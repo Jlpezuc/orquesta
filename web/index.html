@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws://127.0.0.1:* ws://localhost:*; frame-src http://localhost:* http://127.0.0.1:* https:; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Orquesta</title>
+<link rel="icon" href="/icon.png">
+<link rel="stylesheet" href="/vendor/xterm.css">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div id="app">
+  <aside id="side">
+    <div class="side-top">
+      <div class="brand">
+        <img src="/icon.png" alt="" class="logo">
+        <span>Orquesta</span>
+        <div class="grow"></div>
+        <span id="top-actions"></span>
+      </div>
+      <button id="new-btn" class="btn block" type="button"></button>
+      <label class="search">
+        <span class="search-ic"></span>
+        <input id="search" type="search" placeholder="Buscar" aria-label="Buscar conversación o carpeta" title="Busca en los títulos, las carpetas y el contenido" autocomplete="off" spellcheck="false">
+        <span class="kbds"><kbd>Ctrl</kbd><kbd>K</kbd></span>
+      </label>
+    </div>
+    <div id="side-scroll" class="side-scroll">
+      <div id="chips" class="chips"></div>
+      <section id="attn"></section>
+      <section id="open"></section>
+      <section id="hist"></section>
+    </div>
+    <section id="accounts" aria-label="Cuentas"></section>
+    <div id="side-resize"></div>
+  </aside>
+  <main id="main" aria-label="Sesiones"></main>
+</div>
+<div id="conn" hidden>Sin conexión con el núcleo de Orquesta. Reintentando…</div>
+<div id="toasts" aria-live="polite"></div>
+<script type="module" src="/app.js"></script>
+</body>
+</html>

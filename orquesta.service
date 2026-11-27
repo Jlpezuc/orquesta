@@ -1,0 +1,16 @@
+[Unit]
+Description=Orquesta (núcleo: sesiones de agentes y API local)
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/orquesta --service
+Restart=on-failure
+RestartSec=3
+# Solo se detiene el núcleo (él cierra sus sesiones); no los editores o terminales abiertos desde Orquesta.
+KillMode=process
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target
