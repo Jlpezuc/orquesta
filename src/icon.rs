@@ -1,10 +1,12 @@
 //! Ícono de la aplicación (se dibuja en código para no depender de archivos).
 
-/// RGBA de n×n: círculo con degradado violeta, una batuta y pulsos (orquesta).
+/// RGBA de n×n: círculo con degradado violeta, una batuta de director y dos ondas de sonido saliendo de su punta.
 pub fn rgba(n: usize) -> Vec<u8> {
     let mut out = vec![0u8; n * n * 4];
     let sc = n as f32 / 64.0;
     let ss = 4; // supermuestreo para bordes suaves
+    // batuta: del mango (abajo a la izquierda) a la punta, cada vez más fina
+    let (gx, gy, tx, ty) = (-15.0f32, 15.0f32, 4.0f32, -4.0f32);
     for y in 0..n {
         for x in 0..n {
             let mut hits = 0.0f32;
@@ -18,18 +20,27 @@ pub fn rgba(n: usize) -> Vec<u8> {
                     }
                     let t = ((px + py) / 60.0 + 0.5).clamp(0.0, 1.0);
                     let mut c = [118.0 + 90.0 * t, 98.0 - 20.0 * t, 245.0 - 15.0 * t];
-                    // batuta: segmento de (-13,13) a (13,-13)
-                    let (ax, ay, bx, by) = (-13.0f32, 13.0f32, 13.0f32, -13.0f32);
-                    let (dx, dy) = (bx - ax, by - ay);
-                    let tt = (((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
-                    let dist = ((px - ax - tt * dx).powi(2) + (py - ay - tt * dy).powi(2)).sqrt();
-                    let grip = ((px + 13.0).powi(2) + (py - 13.0).powi(2)).sqrt() < 4.2;
-                    let tip = ((px - 13.0).powi(2) + (py + 13.0).powi(2)).sqrt() < 2.6;
-                    // pulsos (arcos) alrededor de la punta
-                    let rt = ((px - 13.0).powi(2) + (py + 13.0).powi(2)).sqrt();
-                    let ang_ok = px < 13.0 + 2.0 && py > -13.0 - 2.0 || (px - 13.0) < -(py + 13.0) * 0.2;
-                    let arc = ang_ok && (((rt - 8.0).abs() < 1.3) || ((rt - 13.5).abs() < 1.3)) && px < 10.0 && py > -10.0;
-                    if dist < 1.9 || grip || tip || arc {
+                    let (dx, dy) = (tx - gx, ty - gy);
+                    let u = (((px - gx) * dx + (py - gy) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+                    let dist = ((px - gx - u * dx).powi(2) + (py - gy - u * dy).powi(2)).sqrt();
+                    let stick = dist < 2.4 - 1.1 * u;
+                    let grip = ((px - gx).powi(2) + (py - gy).powi(2)).sqrt() < 4.6;
+                    // ondas: arcos centrados en la punta, abiertos hacia arriba a la derecha (±42°)
+                    let (wx, wy) = (px - tx, -(py - ty));
+                    let r = (wx * wx + wy * wy).sqrt();
+                    let ang = wy.atan2(wx).to_degrees();
+                    let wave = |radius: f32| {
+                        let w = 1.7;
+                        if (ang - 45.0).abs() <= 42.0 && (r - radius).abs() < w {
+                            return true;
+                        }
+                        // extremos redondeados
+                        [3.0f32, 87.0].iter().any(|a| {
+                            let (ex, ey) = (radius * a.to_radians().cos(), radius * a.to_radians().sin());
+                            ((wx - ex).powi(2) + (wy - ey).powi(2)).sqrt() < w
+                        })
+                    };
+                    if stick || grip || wave(8.0) || wave(14.5) {
                         c = [255.0, 255.0, 255.0];
                     }
                     for k in 0..3 {

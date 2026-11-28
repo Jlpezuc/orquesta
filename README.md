@@ -16,6 +16,7 @@
   <img alt="Núcleo en Rust" src="https://img.shields.io/badge/n%C3%BAcleo-Rust-orange">
   <img alt="Ventana con Electron" src="https://img.shields.io/badge/ventana-Electron-47848f">
   <img alt="Todo local" src="https://img.shields.io/badge/datos-100%25%20locales-success">
+  <a href="LICENSE"><img alt="Licencia MIT" src="https://img.shields.io/badge/licencia-MIT-blue"></a>
 </p>
 
 <p align="center">
@@ -246,3 +247,7 @@ orquesta
   límites conocidos.
 
 Orquesta solo ve las sesiones de Claude Code: no los chats normales de claude.ai, ni sus Projects, artifacts o conectores.
+
+## Licencia
+
+[MIT](LICENSE): úsala, modifícala y compártela libremente, manteniendo el aviso de copyright.
