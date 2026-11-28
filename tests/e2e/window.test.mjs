@@ -6,7 +6,7 @@
 //
 // La captura queda en $E2E_SHOTS (por defecto, carpeta temporal) como ventana.png.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
@@ -94,13 +94,19 @@ test('la ventana abre y la interfaz carga', { skip }, async () => {
 test('cerrar la ventana sin sesiones detiene también el núcleo', { skip }, async () => {
   const core = JSON.parse(fs.readFileSync(path.join(inst.dirs.state, 'core.json'), 'utf8'));
   const c = await cdp();
-  await c.send('Runtime.evaluate', { expression: 'window.close()' });
+  if (WINDOWS) {
+    // como el botón de cerrar de la ventana: WM_CLOSE (taskkill sin /F), que pasa por el diálogo de cierre de Orquesta
+    execFileSync('taskkill', ['/PID', String(win.pid)]);
+  } else {
+    await c.send('Runtime.evaluate', { expression: 'window.close()' });
+  }
   const code = await Promise.race([winExit, sleep(30000).then(() => 'timeout')]);
   assert.notEqual(code, 'timeout', 'la ventana no se cerró');
   const log = fs.readFileSync(path.join(inst.tmp, 'window.log'), 'utf8');
   let trace = '';
   try { trace = fs.readFileSync(path.join(inst.dirs.state, 'electron-data', 'trace.log'), 'utf8'); } catch { /* sin traza */ }
   console.log('código de salida de la ventana:', code, '\n--- window.log ---\n' + log.slice(-1500) + '\n--- trace.log ---\n' + trace);
+  if (WINDOWS) assert.match(trace, /evento close[\s\S]*cerrando: código 0, núcleo propio true/, 'el cierre no pasó por el manejador de la ventana');
   await until(() => !fs.existsSync(path.join(inst.dirs.state, 'core.json')), 'el núcleo se detuvo y borró core.json', 20000);
   // y ya no responde
   await assert.rejects(request({ host: '127.0.0.1', port: core.port, path: '/api/ping', method: 'GET' }));
