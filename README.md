@@ -6,13 +6,13 @@
 
 <p align="center">
   <b>Todas tus cuentas y modelos de IA para programar, en una sola ventana.</b><br>
-  Varias cuentas de Claude Code, OpenCode (con modelos gratis y locales) y ChatGPT · Codex, juntas en una app de escritorio para Linux.
+  Varias cuentas de Claude Code, OpenCode (con modelos gratis y locales) y ChatGPT · Codex, juntas en una app de escritorio para Linux y Windows.
 </p>
 
 <p align="center"><i>Hecha con vibe coding, para hacer vibe coding.</i></p>
 
 <p align="center">
-  <img alt="Linux" src="https://img.shields.io/badge/plataforma-Linux-informational">
+  <img alt="Linux y Windows" src="https://img.shields.io/badge/plataforma-Linux%20%7C%20Windows-informational">
   <img alt="Núcleo en Rust" src="https://img.shields.io/badge/n%C3%BAcleo-Rust-orange">
   <img alt="Ventana con Electron" src="https://img.shields.io/badge/ventana-Electron-47848f">
   <img alt="Todo local" src="https://img.shields.io/badge/datos-100%25%20locales-success">
@@ -168,7 +168,7 @@ en ese momento. Puedes volver a bloquearlo cuando quieras.
 
 ### Conecta otras apps
 
-Orquesta ofrece una **API local** (socket Unix privado, sin abrir puertos) para que otras apps tuyas usen tus sesiones. Un
+Orquesta ofrece una **API local** (socket Unix privado en Linux, canal con nombre privado en Windows; sin abrir puertos) para que otras apps tuyas usen tus sesiones. Un
 ejemplo es **Puente**, que da acceso a Orquesta desde el teléfono. Se puede desactivar en Ajustes. El contrato completo está
 en [API.md](API.md).
 
@@ -193,17 +193,19 @@ en [API.md](API.md).
 
 ## Instalación
 
-### Requisitos
+### Linux
+
+#### Requisitos
 
 - Linux de escritorio.
 - [Rust](https://rustup.rs) (para compilar) y **Electron del sistema** (en Arch: `sudo pacman -S electron`).
 - El CLI de **Claude Code** (`claude`), con al menos una cuenta con sesión iniciada.
 - Opcionales: [`opencode`](https://opencode.ai) (modelos gratis, otros proveedores y Ollama),
   [`codex`](https://github.com/openai/codex) (ChatGPT), [Ollama](https://ollama.com) (modelos locales) y
-  [`gh`](https://cli.github.com) (crear pull requests desde el panel de cambios). Para las capturas con recorte hace falta
+  [`gh`](https://cli.github.com) (crear pull requests desde el panel de cambios). Para las capturas con recorte en Linux hace falta
   Spectacle, `grim` + `slurp` o `gnome-screenshot`.
 
-### Instalar
+#### Instalar
 
 ```bash
 git clone https://github.com/Jlpezuc/orquesta.git
@@ -218,9 +220,49 @@ aplicaciones (con su ícono) y deja el núcleo preparado como servicio de usuari
 orquesta
 ```
 
+### Windows 10 / 11
+
+Instalador por usuario (no pide administrador) que lleva Electron y el núcleo dentro; crea el acceso directo **Orquesta** en
+el menú Inicio (y en el escritorio).
+
+- **Con el instalador**: descarga `Orquesta-Setup-<versión>.exe` (de la página de *Releases*, o del artefacto
+  `orquesta-windows` de la última ejecución de CI en la pestaña *Actions*) y ejecútalo.
+- **Desde el código** (Rust, Node.js 20+ y Git instalados):
+
+  ```powershell
+  git clone https://github.com/Jlpezuc/orquesta.git
+  cd orquesta
+  powershell -ExecutionPolicy Bypass -File .\instalar.ps1
+  ```
+
+  Compila el núcleo, empaqueta Electron con él y lanza el instalador (`-SoloEmpaquetar` lo deja en
+  `packaging\windows\stage\dist`).
+
+Necesitas el CLI de **Claude Code** (`claude`, p. ej. con `irm https://claude.ai/install.ps1 | iex`), con Git para Windows
+instalado como pide Claude Code, y al menos una cuenta con sesión iniciada. `opencode`, `codex`, `gh` y Ollama son opcionales,
+como en Linux.
+
+El núcleo corre como un proceso aparte (sin ventana de consola): cerrar la ventana con sesiones abiertas puede dejarlas en
+segundo plano, igual que en Linux. En *Ajustes → Inicio con Windows* puedes hacer que arranque al iniciar sesión (así las tareas
+programadas y otras apps funcionan sin abrir la ventana). Sus datos están en `%APPDATA%\orquesta` (configuración y tokens) y
+`%LOCALAPPDATA%\orquesta` (estado y registro `core.log`).
+
+**Lo que cambia en Windows**
+
+- **`sudo` no existe**: el candado, `/sudo`, «Permitir sudo» y el acceso por la API están desactivados (la API responde 403).
+- **Terminales**: PowerShell 7 (`pwsh`) o Windows PowerShell en las terminales integradas; «Abrir terminal aquí» usa Windows
+  Terminal si está instalado (si no, PowerShell). Los pasos interactivos (token, login de Codex/OpenCode) abren una consola de
+  PowerShell.
+- **Captura de pantalla con recorte** (`Ctrl+Shift+S`) usa la herramienta de recortes de Windows (`ms-screenclip:`): el recorte
+  queda en el portapapeles y Orquesta lo adjunta.
+- **Avisos** con las notificaciones de Windows; **borrar una conversación** la envía a la Papelera de reciclaje.
+- Abrir una carpeta o un archivo usa el Explorador; hay un aviso en vez de abrir directamente lo que ejecutaría código
+  (`.exe`, `.bat`, `.ps1`, `.js`…).
+- El explorador de carpetas de Orquesta muestra las unidades (`C:`, `D:`…) como raíz.
+
 ### Primeros pasos
 
-1. **Abre Orquesta.** La primera vez crea una cuenta «Principal» que usa el inicio de sesión que ya tengas en `~/.claude`.
+1. **Abre Orquesta.** La primera vez crea una cuenta «Principal» que usa el inicio de sesión que ya tengas en `~/.claude` (`%USERPROFILE%\.claude` en Windows).
 2. **Añade más cuentas** con «＋ Añadir»: con un token de `claude setup-token` (recomendado, no pide volver a iniciar
    sesión), con una carpeta de configuración propia, o con el login actual. Si tienes `opencode` instalado, aparece sola la
    cuenta «OpenCode»; para ChatGPT elige «ChatGPT · Codex».
@@ -234,10 +276,10 @@ orquesta
 - **Todo es local.** Orquesta no se conecta a ningún servidor propio ni envía telemetría: las conversaciones quedan en tu disco (las de
   Claude, en `~/.claude/projects` como siempre) y lo único que sale de tu equipo es lo que ya enviarían `claude`, `opencode`
   o `codex`.
-- **Tokens y configuración** en `~/.config/orquesta` con permisos `0600` (solo tu usuario).
+- **Tokens y configuración** en `~/.config/orquesta` con permisos `0600` (solo tu usuario); en Windows, en `%APPDATA%\orquesta`, dentro de tu perfil.
 - La interfaz se sirve solo en `127.0.0.1`, con cookie de sesión y comprobación de cabeceras; la **API para otras apps** va
-  por un **socket Unix privado** con token (no abre puertos) y puedes desactivarla en Ajustes.
-- La contraseña de `sudo`, si la usas, **solo vive en memoria**.
+  por un **socket Unix privado** (Linux) o un **canal con nombre** (Windows) con token (no abre puertos) y puedes desactivarla en Ajustes.
+- La contraseña de `sudo`, si la usas (solo Linux), **solo vive en memoria**.
 - Los servidores MCP con claves se pasan a los agentes en un archivo privado, no en la línea de comandos.
 
 ## Más información

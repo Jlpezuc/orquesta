@@ -4,14 +4,26 @@ Para que otras apps del usuario (Puente…) manejen las conversaciones de Orques
 
 ## Conexión
 
-- HTTP/1.1 sobre socket Unix: `$XDG_RUNTIME_DIR/orquesta/api.sock` (normalmente `/run/user/<uid>/orquesta/api.sock`), modo 0600.
-- Cabecera `Authorization: Bearer <token>`; el token está en `~/.config/orquesta/api-token` (0600; lo crea Orquesta al arrancar).
+- HTTP/1.1 sobre un canal local privado (nunca un puerto de red):
+  - **Linux**: socket Unix `$XDG_RUNTIME_DIR/orquesta/api.sock` (normalmente `/run/user/<uid>/orquesta/api.sock`), modo 0600.
+  - **Windows**: canal con nombre `\\.\pipe\orquesta-<usuario>` (`<usuario>` = `%USERNAME%` con los caracteres no alfanuméricos
+    cambiados por `_`). Solo admite clientes locales. En Node: `http.request({ socketPath: '\\\\.\\pipe\\orquesta-usuario', … })`
+    funciona igual que con un socket Unix. Para no calcular el nombre, el núcleo escribe el real en
+    `%LOCALAPPDATA%\orquesta\api-endpoint`.
+- Cabecera `Authorization: Bearer <token>`; el token está en `api-token` dentro de la carpeta de configuración
+  (`~/.config/orquesta/` en Linux, `%APPDATA%\orquesta\` en Windows; en Linux con permisos 0600; lo crea Orquesta al arrancar).
   Léelo en cada conexión o cuando recibas 401; no lo copies a otro sitio ni lo mandes al navegador.
 - Cuerpos JSON con `content-type: application/json` (máximo 64 MB). Respuestas JSON; errores `{"error": "texto en español"}`.
-- Códigos: 400 petición inválida · 401 token · 403 no permitido (API o sudo apagados en Ajustes, método no expuesto) · 404 no
+- Códigos: 400 petición inválida · 401 token · 403 no permitido (API o sudo apagados en Ajustes, **sudo en Windows**, método no expuesto) · 404 no
   existe · 409 conflicto (no está abierta, permiso ya resuelto, envío en curso, hay que esperar a que termine el turno).
-- Si el socket no existe o rechaza la conexión, Orquesta está apagada: `systemctl --user start orquesta` y reintenta hasta 10 s.
-  Es un servicio de usuario (arranca al encender el equipo). Si el usuario usó «Salir de Orquesta», queda detenida a propósito.
+- Si el socket no existe o rechaza la conexión, Orquesta está apagada.
+  - **Linux**: `systemctl --user start orquesta` y reintenta hasta 10 s. Es un servicio de usuario (arranca al encender el equipo).
+  - **Windows**: no hay servicio. Orquesta está disponible mientras su núcleo corra: lo lanza la ventana (y se cierra con ella si
+    no quedan sesiones en segundo plano) o, con *Ajustes → Inicio con Windows*, al iniciar sesión (`orquesta-core --service`,
+    siempre vivo hasta «Salir de Orquesta»). Para arrancarlo sin ventana: `orquesta-core.exe --service` (el instalador lo deja en
+    `%LOCALAPPDATA%\Programs\Orquesta\resources\`).
+  Si el usuario usó «Salir de Orquesta», queda detenida a propósito.
+- Las rutas (`cwd`, `path`, `home`…) siempre van con `/`, también en Windows (`C:/Users/ana/proyecto`); acepta ambas barras al recibirlas.
 
 ## Conceptos
 
@@ -34,7 +46,8 @@ Para que otras apps del usuario (Puente…) manejen las conversaciones de Orques
 
 ## Estado
 
-`GET /v1/info` → `{app, api:1, version, pid, started, service, window, sudo:{allowed,unlocked}, cursor}`
+`GET /v1/info` → `{app, api:1, version, pid, started, service, window, platform:"linux|windows", sudo:{supported,allowed,unlocked}, cursor}`
+(`sudo.supported` es `false` en Windows.)
 
 `GET /v1/state` → lo anterior más:
 - `accounts`: `[{id,label,color,auth:"login|token|opencode|codex",email,plan,isDefault,running,busy,usage}]`, con
@@ -131,17 +144,30 @@ Orquesta **no** restringe carpetas: quien la usa a distancia debe aplicar sus pr
 
 ## Sudo
 
-Apagado para otras apps salvo que se active en Ajustes → «Acceso desde otras apps» → «Sudo desde ahí». Apagado, no se puede crear ni
+**No existe en Windows**: `sudo.supported:false`; `/v1/sudo/*` y crear/ajustar una conversación con `sudo:true` responden 403 con un mensaje
+claro (`settings.sudo=false` sigue funcionando para quitárselo a una conversación que lo tenía).
+
+En Linux, apagado para otras apps salvo que se active en Ajustes → «Acceso desde otras apps» → «Sudo desde ahí». Apagado, no se puede crear ni
 manejar una conversación con sudo (403; con `settings:{sudo:false}` se le quita). `POST /v1/sudo/unlock {password}` y `/v1/sudo/lock`.
 
 ## Probar sin tocar la Orquesta del usuario
 
+Hay pruebas automáticas con un `claude` de mentira (`tests/e2e/`, ver docs/DESARROLLO.md) que cubren esta API en Linux y Windows.
+
+Linux:
 ```bash
 T=$(mktemp -d); cp -a ~/.config/orquesta $T/config; mkdir $T/state
 DBUS_SESSION_BUS_ADDRESS=disabled: ORQUESTA_CONFIG_DIR=$T/config ORQUESTA_STATE_DIR=$T/state orquesta --service &
 # socket: $T/state/api.sock   token: $T/config/api-token
 ```
 Comparte las conversaciones reales de `~/.claude/projects`: crea las tuyas con `model:"haiku"` y bórralas con `DELETE`.
+
+Windows (PowerShell; el perfil `~/.claude` sigue siendo el real):
+```powershell
+$env:ORQUESTA_CONFIG_DIR="$env:TEMP\orq\config"; $env:ORQUESTA_STATE_DIR="$env:TEMP\orq\state"
+Start-Process orquesta-core.exe -ArgumentList '--service' -WindowStyle Hidden
+# canal: Get-Content $env:ORQUESTA_STATE_DIR\api-endpoint    token: Get-Content $env:ORQUESTA_CONFIG_DIR\api-token
+```
 
 ```js
 import http from 'node:http';
