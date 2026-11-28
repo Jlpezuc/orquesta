@@ -343,6 +343,9 @@ pub fn trash(p: &Path) -> Result<()> {
 
 /// Aviso del escritorio sin ventana abierta. Con «Abrir» vuelve a abrir la ventana.
 pub fn notify(exe: &Path, title: &str, body: &str) {
+    if super::notifications_off() {
+        return;
+    }
     let (title, body, exe) = (title.to_string(), body.to_string(), exe.to_path_buf());
     let icon = config::state_dir().join("electron/icon.png");
     std::thread::spawn(move || {

@@ -69,3 +69,41 @@ pub fn write_png(path: &std::path::Path, size: usize) -> anyhow::Result<()> {
     enc.write_header()?.write_image_data(&rgba(size))?;
     Ok(())
 }
+
+fn png_bytes(size: usize) -> anyhow::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut enc = png::Encoder::new(&mut buf, size as u32, size as u32);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header()?.write_image_data(&rgba(size))?;
+    Ok(buf)
+}
+
+/// Ícono de Windows (.ico) con varios tamaños, cada uno como PNG (válido desde Windows Vista).
+pub fn write_ico(path: &std::path::Path) -> anyhow::Result<()> {
+    let sizes = [16usize, 24, 32, 48, 64, 128, 256];
+    let images: Vec<Vec<u8>> = sizes.iter().map(|s| png_bytes(*s)).collect::<anyhow::Result<_>>()?;
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0, 0, 1, 0]);
+    out.extend_from_slice(&(sizes.len() as u16).to_le_bytes());
+    let mut offset = 6 + 16 * sizes.len();
+    for (s, img) in sizes.iter().zip(&images) {
+        let dim = if *s >= 256 { 0 } else { *s as u8 }; // 0 significa 256
+        out.extend_from_slice(&[dim, dim, 0, 0]);
+        out.extend_from_slice(&1u16.to_le_bytes()); // planos
+        out.extend_from_slice(&32u16.to_le_bytes()); // bits por píxel
+        out.extend_from_slice(&(img.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(offset as u32).to_le_bytes());
+        offset += img.len();
+    }
+    for img in &images {
+        out.extend_from_slice(img);
+    }
+    std::fs::write(path, out)?;
+    Ok(())
+}
+
+/// `orquesta icon <archivo> [tamaño]`: PNG del tamaño pedido, o un .ico completo si el archivo termina en .ico.
+pub fn write_any(path: &std::path::Path, size: usize) -> anyhow::Result<()> {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ico")) { write_ico(path) } else { write_png(path, size) }
+}

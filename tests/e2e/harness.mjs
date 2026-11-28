@@ -64,9 +64,9 @@ export class Instance {
     this.log = path.join(this.tmp, 'core.log');
   }
 
-  /** `args`: banderas del núcleo (por defecto `--service`). */
-  async start(args = ['--service']) {
-    const { bin, fake } = binaries();
+  /** Config (con el claude de mentira) y entorno aislado. */
+  prepareEnv() {
+    const { fake } = binaries();
     fs.writeFileSync(path.join(this.dirs.config, 'config.json'), JSON.stringify({
       claude_bin: fake,
       accounts: [{ id: 'principal', label: 'Principal', color: '#7c6cf0' }],
@@ -77,6 +77,7 @@ export class Instance {
       ORQUESTA_CONFIG_DIR: this.dirs.config,
       ORQUESTA_STATE_DIR: this.dirs.state,
       DBUS_SESSION_BUS_ADDRESS: 'disabled:',
+      ORQUESTA_NO_NOTIFY: '1', // nada de avisos en el escritorio de quien prueba
       GIT_AUTHOR_NAME: 'Prueba', GIT_AUTHOR_EMAIL: 'prueba@example.invalid',
       GIT_COMMITTER_NAME: 'Prueba', GIT_COMMITTER_EMAIL: 'prueba@example.invalid',
     };
@@ -92,6 +93,12 @@ export class Instance {
     } else if (!process.env.CI) {
       throw new Error('En Windows estas pruebas escriben en tu perfil (~/.claude): ejecútalas solo en CI (define CI=1 para forzarlas)');
     }
+  }
+
+  /** `args`: banderas del núcleo (por defecto `--service`). */
+  async start(args = ['--service']) {
+    const { bin } = binaries();
+    this.prepareEnv();
     const out = fs.openSync(this.log, 'a');
     this.child = spawn(bin, args, { env: this.env, stdio: ['ignore', out, out], windowsHide: true });
     this.exited = new Promise((r) => this.child.once('exit', (code) => r(code)));

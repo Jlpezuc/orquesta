@@ -33,6 +33,11 @@ pub fn name() -> &'static str {
     }
 }
 
+/// Las pruebas automáticas apagan los avisos del escritorio con `ORQUESTA_NO_NOTIFY=1`.
+pub fn notifications_off() -> bool {
+    std::env::var_os("ORQUESTA_NO_NOTIFY").is_some()
+}
+
 /// Mensaje cuando algo pide sudo en un sistema que no lo tiene.
 pub const NO_SUDO: &str = "sudo no existe en Windows: esta función no está disponible";
 

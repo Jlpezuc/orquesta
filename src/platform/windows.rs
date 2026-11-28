@@ -285,6 +285,9 @@ pub fn trash(p: &Path) -> Result<()> {
 /// Aviso sin ventana abierta: lo muestra un Electron mínimo (notificación nativa de Windows). Si el usuario
 /// pulsa el aviso, se vuelve a abrir la ventana.
 pub fn notify(exe: &Path, title: &str, body: &str) {
+    if super::notifications_off() {
+        return;
+    }
     let (title, body, exe) = (title.to_string(), body.to_string(), exe.to_path_buf());
     std::thread::spawn(move || {
         if crate::window::notify_blocking(&title, &body) {

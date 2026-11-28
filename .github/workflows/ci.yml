@@ -1,0 +1,127 @@
+name: CI
+
+# Compila Orquesta en Linux y Windows, ejecuta las pruebas del núcleo y de la API local con un `claude` de mentira
+# (sin credenciales ni modelos reales), empaqueta el instalador de Windows y lo publica como artefacto.
+# Con una etiqueta `v*` además lo adjunta a un release.
+on:
+  push:
+    branches: [main, 'orquesta/**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux (compilar + pruebas)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Compilar
+        run: |
+          cargo build --release
+          cargo build --release --example fake_claude
+      - name: Pruebas unitarias
+        run: cargo test --release
+      - name: Clippy
+        run: cargo clippy --release
+      - name: JavaScript de la interfaz y de Electron (sintaxis)
+        run: |
+          node --check web/app.js
+          node --check electron/main.js
+          node --check electron/preload.js
+      - name: Pruebas del núcleo y de la API local
+        run: node --test tests/e2e/core.test.mjs
+      - name: Comprobar que también compila para Windows (GNU)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq gcc-mingw-w64-x86-64
+          rustup target add x86_64-pc-windows-gnu
+          cargo check --target x86_64-pc-windows-gnu
+
+  windows:
+    name: Windows (compilar + pruebas + instalador)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Compilar
+        run: |
+          cargo build --release
+          cargo build --release --example fake_claude
+      - name: Pruebas unitarias
+        run: cargo test --release
+      - name: Pruebas del núcleo y de la API local (canal con nombre, PTY, git, papelera…)
+        run: node --test tests/e2e/core.test.mjs
+      - name: Empaquetar el instalador (Electron + núcleo)
+        run: node packaging/windows/build.mjs
+      - name: Instalar en silencio
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem packaging/windows/stage/dist -Filter 'Orquesta-Setup-*.exe' | Select-Object -First 1
+          Write-Host "Instalando $($setup.Name)"
+          Start-Process -FilePath $setup.FullName -ArgumentList '/S' -Wait
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\Orquesta'
+          Get-ChildItem $dir | Select-Object -First 30 | Format-Table Name, Length
+          foreach ($f in @('Orquesta.exe', 'resources\orquesta-core.exe', 'resources\app.asar', 'Uninstall Orquesta.exe')) {
+            if (-not (Test-Path (Join-Path $dir $f))) { throw "falta $f en la instalación" }
+          }
+          $lnk = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Orquesta.lnk'
+          if (-not (Test-Path $lnk)) { throw "falta el acceso directo del menú Inicio: $lnk" }
+          $sh = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
+          Write-Host "Acceso directo -> $($sh.TargetPath)  icono: $($sh.IconLocation)"
+          "ORQUESTA_WINDOW_EXE=$dir\Orquesta.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "E2E_SHOTS=$env:RUNNER_TEMP\capturas" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Prueba de la ventana instalada (abre, carga la interfaz, captura, cierra)
+        run: node --test tests/e2e/window.test.mjs
+      - name: Subir captura de la ventana
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-captura-ventana
+          path: ${{ runner.temp }}/capturas/*.png
+          if-no-files-found: warn
+      - name: Desinstalar
+        if: always()
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\Orquesta'
+          $un = Join-Path $dir 'Uninstall Orquesta.exe'
+          if (Test-Path $un) {
+            Start-Process -FilePath $un -ArgumentList '/S' -Wait
+            Start-Sleep -Seconds 5
+            if (Test-Path (Join-Path $dir 'Orquesta.exe')) { Write-Warning 'el desinstalador no quitó Orquesta.exe' } else { Write-Host 'desinstalada' }
+          }
+      - name: Subir instalador
+        uses: actions/upload-artifact@v4
+        with:
+          name: orquesta-windows
+          path: |
+            packaging/windows/stage/dist/Orquesta-Setup-*.exe
+            packaging/windows/stage/dist/Orquesta-*.zip
+          if-no-files-found: error
+
+  release:
+    name: Publicar release (solo etiquetas v*)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: orquesta-windows
+          path: dist
+      - name: Crear el release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "Orquesta $GITHUB_REF_NAME" --generate-notes

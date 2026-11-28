@@ -23,7 +23,7 @@ fn main() -> anyhow::Result<()> {
         Some("askpass") => std::process::exit(mcp::run_askpass()),
         Some("icon") => {
             let size = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(256);
-            return icon::write_png(std::path::Path::new(args.get(2).map(|s| s.as_str()).unwrap_or("orquesta.png")), size);
+            return icon::write_any(std::path::Path::new(args.get(2).map(|s| s.as_str()).unwrap_or("orquesta.png")), size);
         }
         Some("ensure-core") => return ensure_core(),
         Some("-h") | Some("--help") => {
