@@ -213,7 +213,14 @@ describe('interfaz web', () => {
     const ws = new WebSocket(`ws://127.0.0.1:${inst.core.port}/ui/term/${t.ok.id}`, { headers: { cookie: ui.cookie, origin: `http://127.0.0.1:${inst.core.port}` } });
     let seen = '';
     ws.binaryType = 'arraybuffer';
-    ws.onmessage = (m) => { seen += typeof m.data === 'string' ? m.data : Buffer.from(m.data).toString('utf8'); };
+    let answered = 0;
+    ws.onmessage = (m) => {
+      seen += typeof m.data === 'string' ? m.data : Buffer.from(m.data).toString('utf8');
+      // ConPTY (Windows) pregunta la posición del cursor (ESC[6n) y no sigue hasta que el terminal contesta;
+      // en la interfaz real lo hace xterm.js.
+      const asked = (seen.match(/\x1b\[6n/g) || []).length;
+      while (answered < asked) { answered++; ws.send(JSON.stringify({ t: 'in', d: '\x1b[1;1R' })); }
+    };
     await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(new Error('no abrió el WebSocket de la terminal')); });
     await sleep(WINDOWS ? 2500 : 500);
     ws.send(JSON.stringify({ t: 'in', d: WINDOWS ? 'Write-Output ("orq-" + "ok-" + (6*7))\r' : 'echo orq-ok-$((6*7))\r' }));
