@@ -30,7 +30,7 @@ before(async () => {
   // El núcleo NO se arranca aquí: lo lanza la propia ventana (como hace el acceso directo del menú Inicio).
   inst.prepareEnv();
   const bin = winExe || binaries().bin;
-  const env = { ...inst.env };
+  const env = { ...inst.env, ORQUESTA_TRACE: '1' };
   if (linuxWindow) {
     env.ORQUESTA_ELECTRON_ARGS = `--remote-debugging-port=${debugPort} --ozone-platform=x11 --no-sandbox`;
     delete env.WAYLAND_DISPLAY;
@@ -97,6 +97,8 @@ test('cerrar la ventana sin sesiones detiene también el núcleo', { skip }, asy
   await c.send('Runtime.evaluate', { expression: 'window.close()' });
   const code = await Promise.race([winExit, sleep(30000).then(() => 'timeout')]);
   assert.notEqual(code, 'timeout', 'la ventana no se cerró');
+  const log = fs.readFileSync(path.join(inst.tmp, 'window.log'), 'utf8');
+  console.log('código de salida de la ventana:', code, '\n--- window.log ---\n' + log.slice(-1500));
   await until(() => !fs.existsSync(path.join(inst.dirs.state, 'core.json')), 'el núcleo se detuvo y borró core.json', 20000);
   // y ya no responde
   await assert.rejects(request({ host: '127.0.0.1', port: core.port, path: '/api/ping', method: 'GET' }));

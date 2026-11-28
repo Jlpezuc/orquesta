@@ -163,6 +163,7 @@ function create() {
     }
     closing = true;
     if (selfLaunched && code === 0 && !SERVICE) await quitCore();
+    if (process.env.ORQUESTA_DEV || process.env.ORQUESTA_TRACE) console.log(`[orquesta] ventana cerrada: código ${code}, núcleo propio ${selfLaunched}, servicio ${SERVICE}`);
     app.exit(code);
   });
   win.on('closed', () => { win = null; });
