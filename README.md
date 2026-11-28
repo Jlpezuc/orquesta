@@ -9,6 +9,8 @@
   Varias cuentas de Claude Code, OpenCode (con modelos gratis y locales) y ChatGPT · Codex, juntas en una app de escritorio para Linux.
 </p>
 
+<p align="center"><i>Hecha con vibe coding, para hacer vibe coding.</i></p>
+
 <p align="center">
   <img alt="Linux" src="https://img.shields.io/badge/plataforma-Linux-informational">
   <img alt="Núcleo en Rust" src="https://img.shields.io/badge/n%C3%BAcleo-Rust-orange">
@@ -35,6 +37,13 @@ distintas y ninguna idea de cuánta cuota te queda. Orquesta junta todo eso:
   guarda un punto de restauración.
 - **Es tuyo y es local**: no hay servidor de Orquesta ni cuenta que crear. Usa los programas oficiales (`claude`, `opencode`,
   `codex`) que ya tienes instalados.
+
+### Hecha con vibe coding
+
+Orquesta no salió de un plan de diseño: nació de programar conversando con agentes y de chocar, una y otra vez, con lo
+que faltaba. Cada función existe porque hizo falta en el día a día. Se escribió casi entera dando instrucciones a agentes
+de IA, y desde que pudo hacerlo, dentro de la propia Orquesta: un jefe repartiendo tareas entre cuentas, permisos
+aprobados con un clic y conversaciones que siguen con otra cuenta cuando una se queda sin cuota.
 
 ## Lo que puedes hacer
 
