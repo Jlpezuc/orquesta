@@ -273,5 +273,10 @@ if (NOTIFY) {
     win.focus();
   });
   app.whenReady().then(create);
-  app.on('window-all-closed', () => { trace('window-all-closed'); app.quit(); });
+  app.on('window-all-closed', async () => {
+    // cierre sin pasar por el diálogo (p. ej. la página llamó a window.close()): salir del todo
+    trace('window-all-closed');
+    if (selfLaunched && !SERVICE) await quitCore();
+    app.quit();
+  });
 }
