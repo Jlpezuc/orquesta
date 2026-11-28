@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::os::unix::fs::PermissionsExt;
+use crate::platform;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Serialize, Deserialize, Default, Debug)]
@@ -119,7 +119,8 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             port: 8787,
-            claude_bin: "~/.local/bin/claude".into(),
+            // en Windows se busca en el PATH y en los sitios habituales (ver `Config::bin`)
+            claude_bin: if cfg!(windows) { "claude".into() } else { "~/.local/bin/claude".into() },
             opencode_bin: "opencode".into(),
             codex_bin: "codex".into(),
             codex_acp_bin: "codex-acp".into(),
@@ -142,7 +143,7 @@ pub fn home() -> PathBuf {
 pub fn expand(p: &str) -> PathBuf {
     if p == "~" {
         home()
-    } else if let Some(rest) = p.strip_prefix("~/") {
+    } else if let Some(rest) = p.strip_prefix("~/").or_else(|| if cfg!(windows) { p.strip_prefix("~\\") } else { None }) {
         home().join(rest)
     } else {
         PathBuf::from(p)
@@ -162,7 +163,9 @@ pub fn state_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("ORQUESTA_STATE_DIR") {
         return PathBuf::from(d);
     }
-    dirs::state_dir().unwrap_or_else(|| home().join(".local/state")).join("orquesta")
+    // Windows no tiene «state»: %LOCALAPPDATA% (la configuración va en %APPDATA%)
+    let base = if cfg!(windows) { dirs::data_local_dir() } else { dirs::state_dir() };
+    base.unwrap_or_else(|| home().join(".local/state")).join("orquesta")
 }
 
 pub fn tokens_dir() -> PathBuf {
@@ -176,11 +179,11 @@ fn config_path() -> PathBuf {
 pub fn write_private(path: &Path, data: &str) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        platform::private_dir(dir);
     }
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, data)?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    platform::private_file(&tmp)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -248,7 +251,18 @@ impl Config {
     }
 
     pub fn bin(&self) -> PathBuf {
-        expand(&self.claude_bin)
+        if !cfg!(windows) {
+            return expand(&self.claude_bin);
+        }
+        // Windows: el instalador nativo deja claude.exe en ~/.local/bin; con npm queda un claude.cmd en %APPDATA%\npm
+        let found = which(&self.claude_bin)
+            .or_else(|| which("claude"))
+            .or_else(|| which("~/.local/bin/claude"))
+            .or_else(|| dirs::config_dir().and_then(|d| which(&d.join("npm/claude").to_string_lossy())));
+        match found {
+            Some(p) => unshim(p),
+            None => expand(&self.claude_bin),
+        }
     }
 }
 
@@ -274,12 +288,29 @@ fn import_puente(cfg: &mut Config) {
     }
 }
 
+/// Busca un programa en el PATH. En Windows prueba también `.exe`, `.cmd`, `.bat` y `.com`.
 pub fn which(bin: &str) -> Option<PathBuf> {
+    let found = |p: &Path| platform::exe_candidates(p).into_iter().find(|c| c.is_file());
     let p = expand(bin);
     if p.is_absolute() {
-        return p.is_file().then_some(p);
+        return found(&p);
     }
-    std::env::var("PATH").ok()?.split(':').map(|d| PathBuf::from(d).join(bin)).find(|c| c.is_file())
+    std::env::split_paths(&std::env::var_os("PATH")?).find_map(|d| found(&d.join(bin)))
+}
+
+/// Los `.cmd` de npm no aceptan argumentos con saltos de línea (el prompt del sistema los tiene): si junto al
+/// `.cmd` está el ejecutable nativo del CLI, se usa ese.
+fn unshim(p: PathBuf) -> PathBuf {
+    let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if ext == "cmd" || ext == "bat" {
+        if let Some(dir) = p.parent() {
+            let native = dir.join("node_modules/@anthropic-ai/claude-code/bin/claude.exe");
+            if native.is_file() {
+                return native;
+            }
+        }
+    }
+    p
 }
 
 impl Account {

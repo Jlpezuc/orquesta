@@ -1,5 +1,6 @@
-//! API local para otras apps del usuario (Puente…). HTTP sobre un socket Unix privado (0600): no hay puerto
-//! de red ni se puede llamar desde un navegador. Además exige el token de `<config>/api-token`.
+//! API local para otras apps del usuario (Puente…). HTTP sobre un socket Unix privado (0600) en Linux o un canal
+//! con nombre (`\\.\pipe\orquesta-<usuario>`) en Windows: no hay puerto de red ni se puede llamar desde un
+//! navegador. Además exige el token de `<config>/api-token`.
 //! El contrato está documentado en API.md; los cambios incompatibles suben `API_VERSION`.
 use crate::app::{App, Live, SessionOpts, now};
 use crate::{config, history};
@@ -222,7 +223,7 @@ fn title_of(app: &App, id: &str) -> String {
             return crate::extra::shown_title(id, false, &i.title);
         }
     }
-    crate::extra::shown_title(id, false, opts.map(|o| o.cwd.rsplit('/').next().unwrap_or("").to_string()).as_deref().unwrap_or("Conversación"))
+    crate::extra::shown_title(id, false, opts.map(|o| o.cwd.rsplit(['/', '\\']).next().unwrap_or("").to_string()).as_deref().unwrap_or("Conversación"))
 }
 
 // ================================================================ sesiones abiertas desde fuera
@@ -255,12 +256,15 @@ pub async fn reaper(app: Arc<App>) {
 
 // ================================================================ servidor
 
-pub fn socket_path() -> PathBuf {
-    if std::env::var_os("ORQUESTA_STATE_DIR").is_some() {
-        return config::state_dir().join("api.sock"); // núcleo aislado (pruebas)
-    }
-    let run = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| format!("/run/user/{}", unsafe { libc::getuid() }));
-    PathBuf::from(run).join("orquesta").join("api.sock")
+/// Dónde escucha la API (ruta del socket Unix o nombre del canal en Windows).
+#[allow(dead_code)]
+pub fn endpoint() -> String {
+    crate::platform::api_endpoint()
+}
+
+/// Borra lo que la API dejó en disco al salir.
+pub fn cleanup() {
+    crate::platform::api_cleanup();
 }
 
 fn token_path() -> PathBuf {
@@ -294,16 +298,8 @@ pub fn last_seen() -> u64 {
 }
 
 pub fn serve(app: Arc<App>) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let path = socket_path();
     let token: Arc<str> = load_token()?.into();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    }
-    let _ = std::fs::remove_file(&path); // de una ejecución anterior
-    let listener = tokio::net::UnixListener::bind(&path)?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    let listener = crate::platform::api_bind()?;
     let api = Api { app, token };
     let router = Router::new()
         .route("/v1/info", get(info))
@@ -335,7 +331,7 @@ async fn guard(State(api): S, req: Request, next: Next) -> Response {
     let sent = req.headers().get(header::AUTHORIZATION).and_then(|h| h.to_str().ok()).and_then(|h| h.strip_prefix("Bearer ")).unwrap_or("");
     let same = sent.len() == api.token.len() && sent.bytes().zip(api.token.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
     if !same {
-        return fail(StatusCode::UNAUTHORIZED, "token inválido (está en ~/.config/orquesta/api-token)");
+        return fail(StatusCode::UNAUTHORIZED, &format!("token inválido (está en {})", token_path().display()));
     }
     if !api.app.cfg.read().unwrap().remote.enabled {
         return fail(StatusCode::FORBIDDEN, "el acceso desde otras apps está desactivado en Orquesta (Ajustes)");
@@ -416,6 +412,9 @@ fn known(app: &App, id: &str) -> std::result::Result<String, Fail> {
 }
 
 fn sudo_allowed(app: &App, body: &Value) -> std::result::Result<(), Fail> {
+    if body["sudo"] == true && !crate::platform::SUDO {
+        return Err(forbidden(crate::platform::NO_SUDO));
+    }
     if body["sudo"] == true && !app.cfg.read().unwrap().remote.sudo {
         return Err(forbidden("sudo desde otras apps está desactivado en Orquesta (Ajustes)"));
     }
@@ -425,6 +424,9 @@ fn sudo_allowed(app: &App, body: &Value) -> std::result::Result<(), Fail> {
 /// Con sudo apagado para otras apps tampoco se puede manejar una conversación que ya lo tiene.
 fn sudo_conv(app: &App, id: &str) -> std::result::Result<(), Fail> {
     let opts = app.live(id).map(|l| l.st.lock().unwrap().opts.clone()).or_else(|| app.meta.lock().unwrap().get(id).cloned());
+    if opts.as_ref().is_some_and(|o| o.sudo) && !crate::platform::SUDO {
+        return Err(forbidden("esta conversación tiene sudo, que no existe en Windows: manda settings.sudo=false para quitárselo"));
+    }
     if opts.is_some_and(|o| o.sudo) && !app.cfg.read().unwrap().remote.sudo {
         return Err(forbidden("esta conversación tiene sudo y el sudo desde otras apps está desactivado en Orquesta (manda settings.sudo=false para quitárselo)"));
     }
@@ -438,7 +440,8 @@ fn info_json(app: &App) -> Value {
     json!({
         "app": "orquesta", "api": API_VERSION, "version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(),
         "started": crate::extra::started(), "service": app.service, "window": app.windows.load(Ordering::Relaxed) > 0,
-        "sudo": {"allowed": cfg.remote.sudo, "unlocked": app.sudo_pw.lock().unwrap().is_some()},
+        "platform": crate::platform::name(),
+        "sudo": {"supported": crate::platform::SUDO, "allowed": crate::platform::SUDO && cfg.remote.sudo, "unlocked": app.sudo_pw.lock().unwrap().is_some()},
         "cursor": app.bus.cursor(app.bus.last()),
     })
 }
@@ -460,7 +463,7 @@ async fn state(State(api): S) -> R {
         v["schedules"] = json!(cfg.schedules);
         // nunca se entregan comandos ni claves de los MCP
         v["mcpServers"] = json!(cfg.mcp_servers.iter().map(|m| json!({"name": m.name, "default_on": m.default_on})).collect::<Vec<_>>());
-        v["home"] = json!(config::home());
+        v["home"] = json!(crate::platform::slash(&config::home()));
         v["options"] = json!({
             "models": [["fable", "Fable"], ["opus", "Opus"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]],
             "efforts": [["low", "Bajo"], ["medium", "Medio"], ["high", "Alto"], ["xhigh", "Muy alto"], ["max", "Máximo"]],
@@ -515,7 +518,7 @@ async fn list(State(api): S, Query(q): Query<HashMap<String, String>>) -> R {
         let app = &api.app;
         let text = q.get("q").cloned().unwrap_or_default();
         let limit: usize = q.get("limit").and_then(|x| x.parse().ok()).unwrap_or(100).clamp(1, 2000);
-        let cwd = q.get("cwd").map(|c| config::expand(c).to_string_lossy().to_string());
+        let cwd = q.get("cwd").map(|c| crate::platform::slash(&config::expand(c)));
         let account = q.get("account").cloned();
         let only_open = q.get("open").is_some_and(|x| x == "1");
         let mut out: Vec<Value> = vec![];
@@ -779,6 +782,9 @@ async fn remove(State(api): S, Path(id): Path<String>, Query(q): Query<HashMap<S
 
 async fn sudo(State(api): S, Path(what): Path<String>, Body(b): Body) -> R {
     let app = &api.app;
+    if !crate::platform::SUDO {
+        return Err(forbidden(crate::platform::NO_SUDO));
+    }
     match what.as_str() {
         "lock" => app.sudo_lock(),
         "unlock" => {

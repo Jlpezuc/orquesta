@@ -9,6 +9,7 @@ contextBridge.exposeInMainWorld('orq', {
   onOpenSession: (cb) => ipcRenderer.on('open-session', (_e, sid) => cb(sid)),
   zoom: (delta) => ipcRenderer.invoke('zoom', delta),
   setTheme: (pref) => ipcRenderer.invoke('theme', String(pref)),
+  screenshot: () => ipcRenderer.invoke('screenshot'),
   quit: () => ipcRenderer.invoke('quit'),
   hide: () => ipcRenderer.invoke('hide'),
 });

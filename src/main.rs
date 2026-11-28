@@ -8,14 +8,13 @@ mod history;
 mod icon;
 mod mcp;
 mod ops;
-mod ui;
+mod platform;
 mod term;
+mod ui;
 mod web;
+mod window;
 
 use std::path::PathBuf;
-
-const ELECTRON_MAIN: &str = include_str!("../electron/main.js");
-const ELECTRON_PRELOAD: &str = include_str!("../electron/preload.js");
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -26,15 +25,18 @@ fn main() -> anyhow::Result<()> {
             let size = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(256);
             return icon::write_png(std::path::Path::new(args.get(2).map(|s| s.as_str()).unwrap_or("orquesta.png")), size);
         }
+        Some("ensure-core") => return ensure_core(),
         Some("-h") | Some("--help") => {
             println!("orquesta            abre la ventana (o se conecta al núcleo que ya corre en segundo plano)\norquesta --server   solo el núcleo (imprime la URL de la interfaz)");
             return Ok(());
         }
         _ => {}
     }
-    // --service: igual que --server, pero lanzado por systemd (no imprime la URL, que lleva el token).
+    // --service: igual que --server, pero lanzado por systemd o al iniciar sesión (no imprime la URL, que lleva el token).
     let service = args.iter().any(|a| a == "--service");
-    let server_only = service || args.iter().any(|a| a == "--server");
+    // --background: el núcleo que lanza la ventana (Windows) como proceso aparte; se cierra con ella si no hay sesiones.
+    let background = args.iter().any(|a| a == "--background");
+    let server_only = service || background || args.iter().any(|a| a == "--server");
 
     // ¿Ya hay un núcleo corriendo (en segundo plano o con su ventana)? Entonces solo abrimos una ventana.
     if !server_only {
@@ -51,7 +53,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     if service {
-        user_path();
+        platform::user_path();
     }
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let code = rt.block_on(async {
@@ -110,16 +112,16 @@ fn main() -> anyhow::Result<()> {
         let url = format!("http://127.0.0.1:{port}/?k={}", app.ui_token);
         let quit = app.quit.clone();
         if server_only {
-            if !service {
+            if !service && !background {
                 println!("{url}");
             }
         } else {
-            let mut child = electron_command(&url)?.spawn()?;
+            let mut child = window::command(&url)?.spawn()?;
             let code = tokio::select! {
                 s = child.wait() => s?.code().unwrap_or(0),
                 _ = quit.notified() => 0,
                 _ = tokio::signal::ctrl_c() => 0,
-                _ = sigterm() => 0,
+                _ = platform::terminate() => 0,
             };
             // 10: la ventana se cerró dejando las sesiones en segundo plano.
             if code != 10 {
@@ -130,26 +132,17 @@ fn main() -> anyhow::Result<()> {
         tokio::select! {
             _ = quit.notified() => {},
             _ = tokio::signal::ctrl_c() => {},
-            _ = sigterm() => {},
+            _ = platform::terminate() => {},
         }
         anyhow::Ok(0)
     });
     let _ = std::fs::remove_file(core_file());
-    let _ = std::fs::remove_file(api::socket_path());
+    api::cleanup();
     term::kill_all();
     let code = code?;
     // Al salir se detienen los procesos del CLI (kill_on_drop).
     rt.shutdown_timeout(std::time::Duration::from_secs(2));
     std::process::exit(code);
-}
-
-async fn sigterm() {
-    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-        Ok(mut s) => {
-            s.recv().await;
-        }
-        Err(_) => std::future::pending::<()>().await,
-    }
 }
 
 fn core_file() -> PathBuf {
@@ -171,7 +164,7 @@ struct Core {
 fn running_core() -> Option<Core> {
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(core_file()).ok()?).ok()?;
     let pid = v["pid"].as_u64()?;
-    if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+    if !platform::pid_alive(pid) {
         return None;
     }
     let core = Core { port: v["port"].as_u64()? as u16, token: v["token"].as_str()?.to_string(), service: v["service"] == true };
@@ -181,35 +174,6 @@ fn running_core() -> Option<Core> {
         .map(|r| r.status() == 200)
         .unwrap_or(false);
     ok.then_some(core)
-}
-
-/// El servicio puede arrancar (al encender) antes de que el escritorio cargue el PATH del usuario, y los agentes
-/// lo necesitan (cargo, ~/.local/bin…): se le pregunta a su shell.
-fn user_path() {
-    let shell = unsafe {
-        let pw = libc::getpwuid(libc::getuid());
-        if pw.is_null() {
-            return;
-        }
-        std::ffi::CStr::from_ptr((*pw).pw_shell).to_string_lossy().to_string()
-    };
-    let out = std::process::Command::new("timeout")
-        .args(["5", &shell, "-l", "-c", "printenv PATH"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output();
-    let Ok(out) = out else { return };
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
-    let Some(line) = text.lines().rev().find(|l| l.starts_with('/')) else { return };
-    let now = std::env::var("PATH").unwrap_or_default();
-    let mut dirs: Vec<&str> = vec![];
-    for d in now.split(':').chain(line.split(':')).filter(|d| !d.is_empty()) {
-        if !dirs.contains(&d) {
-            dirs.push(d);
-        }
-    }
-    // aún no hay más hilos
-    unsafe { std::env::set_var("PATH", dirs.join(":")) };
 }
 
 /// Mismo puerto que la última vez si está libre: las preferencias de la ventana (tema, modo de cierre…) van
@@ -225,16 +189,10 @@ async fn bind_ui(saved: u16) -> std::io::Result<tokio::net::TcpListener> {
     tokio::net::TcpListener::bind(("127.0.0.1", 0)).await
 }
 
-/// Arranca el núcleo como servicio de usuario (si está instalado) y espera a que responda.
+/// Arranca el núcleo en segundo plano (servicio de usuario en Linux; proceso independiente en Windows) y espera
+/// a que responda.
 fn start_service() -> Option<Core> {
-    if std::env::var_os("ORQUESTA_STATE_DIR").is_some() || std::env::var_os("ORQUESTA_CONFIG_DIR").is_some() {
-        return None; // núcleo aislado
-    }
-    if !config::home().join(".config/systemd/user/orquesta.service").exists() {
-        return None;
-    }
-    let ok = std::process::Command::new("systemctl").args(["--user", "start", "orquesta.service"]).status().ok()?.success();
-    if !ok {
+    if !platform::spawn_core(&std::env::current_exe().ok()?) {
         return None;
     }
     for _ in 0..100 {
@@ -250,7 +208,7 @@ fn start_service() -> Option<Core> {
 fn attach(core: &Core) -> anyhow::Result<()> {
     let url = format!("http://127.0.0.1:{}/?k={}", core.port, core.token);
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let code = rt.block_on(async { electron_command(&url)?.status().await.map_err(anyhow::Error::from) })?.code();
+    let code = rt.block_on(async { window::command(&url)?.status().await.map_err(anyhow::Error::from) })?.code();
     // 0: el usuario eligió salir del todo. 10: segundo plano. 11: ya había una ventana abierta.
     // Como servicio no depende de la ventana: «Salir de Orquesta» ya lo detiene desde la interfaz.
     if code == Some(0) && !core.service {
@@ -261,70 +219,19 @@ fn attach(core: &Core) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Electron del sistema (`electron`, `electron43`…) o el indicado en ORQUESTA_ELECTRON.
-fn find_electron() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("ORQUESTA_ELECTRON") {
-        return config::which(&p);
-    }
-    if let Some(p) = config::which("electron") {
-        return Some(p);
-    }
-    let mut best: Option<(u32, PathBuf)> = None;
-    for dir in std::env::var("PATH").unwrap_or_default().split(':') {
-        let Ok(rd) = std::fs::read_dir(dir) else { continue };
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if let Some(v) = name.strip_prefix("electron").and_then(|v| v.parse::<u32>().ok()) {
-                if best.as_ref().map(|(b, _)| v > *b).unwrap_or(true) {
-                    best = Some((v, e.path()));
-                }
-            }
-        }
-    }
-    best.map(|(_, p)| p)
-}
-
-fn electron_command(url: &str) -> anyhow::Result<tokio::process::Command> {
-    let bin = find_electron().ok_or_else(|| {
-        anyhow::anyhow!("no encontré Electron. Instálalo (p. ej. «sudo pacman -S electron») o usa «orquesta --server».")
-    })?;
-    let dir = config::state_dir().join("electron");
-    std::fs::create_dir_all(&dir)?;
-    let write_if_changed = |name: &str, body: &str| -> std::io::Result<()> {
-        let p = dir.join(name);
-        if std::fs::read_to_string(&p).ok().as_deref() != Some(body) {
-            std::fs::write(p, body)?;
-        }
-        Ok(())
+/// `orquesta ensure-core`: se asegura de que haya un núcleo en marcha (lo lanza si hace falta) e imprime en JSON
+/// cómo conectarse. Lo usa la ventana empaquetada de Windows, que arranca sin pasar por este binario.
+fn ensure_core() -> anyhow::Result<()> {
+    let core = match running_core().or_else(start_service) {
+        Some(c) => c,
+        None => anyhow::bail!("no se pudo arrancar el núcleo de Orquesta (mira core.log en la carpeta de estado)"),
     };
-    write_if_changed("main.js", ELECTRON_MAIN)?;
-    write_if_changed("preload.js", ELECTRON_PRELOAD)?;
-    write_if_changed(
-        "package.json",
-        r#"{"name":"orquesta","productName":"Orquesta","main":"main.js","desktopName":"orquesta.desktop"}"#,
-    )?;
-    // se regenera siempre: si el logo cambia entre versiones, la ventana y los avisos usan el nuevo
-    let icon = dir.join("icon.png");
-    let tmp = dir.join("icon.png.tmp");
-    icon::write_png(&tmp, 256)?;
-    if std::fs::read(&tmp).ok() != std::fs::read(&icon).ok() {
-        std::fs::rename(&tmp, &icon)?;
-    } else {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    let mut cmd = tokio::process::Command::new(bin);
-    cmd.arg(&dir)
-        .arg(format!("--orquesta-url={url}"))
-        .arg(format!("--orquesta-icon={}", icon.display()))
-        .arg(format!("--orquesta-data={}", config::state_dir().join("electron-data").display()))
-        .kill_on_drop(true);
-    // Wayland nativo cuando existe (nítido con escalado); si no, X11.
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        cmd.arg("--ozone-platform=wayland").arg("--enable-wayland-ime");
-    }
-    cmd.env("CHROME_DESKTOP", "orquesta.desktop");
-    if let Ok(extra) = std::env::var("ORQUESTA_ELECTRON_ARGS") {
-        cmd.args(extra.split_whitespace());
-    }
-    Ok(cmd)
+    let out = serde_json::json!({
+        "url": format!("http://127.0.0.1:{}/?k={}", core.port, core.token),
+        "icon": window::icon_path()?,
+        "data": config::state_dir().join("electron-data"),
+        "service": core.service,
+    });
+    println!("{out}");
+    Ok(())
 }

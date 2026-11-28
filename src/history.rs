@@ -84,7 +84,7 @@ fn parse(path: &Path, size: u64, mtime: u64) -> Option<HistItem> {
         let t = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
         if cwd.is_none() {
             if let Some(c) = v.get("cwd").and_then(|c| c.as_str()) {
-                cwd = Some(c.to_string());
+                cwd = Some(crate::platform::slash_str(c));
             }
         }
         match t {

@@ -265,7 +265,7 @@ async function act(method, body, okMsg) {
 
 const S = {
   accounts: [], sessions: [], history: [], defaults: { model: 'opus', effort: 'high', permission_mode: 'acceptEdits' },
-  favorites: [], ocModels: [], sudo: false, hasCodex: false, hasAdapter: false, home: '', defaultAccount: null,
+  favorites: [], ocModels: [], sudo: false, sudoSupported: true, platform: '', hasCodex: false, hasAdapter: false, home: '', defaultAccount: null,
   filter: store.get('filter', null), query: '', accCards: new Set(store.get('accCards', [])),
   kids: {}, kidsOpen: new Set(store.get('kidsOpen', [])), drafts: {}, opening: null, buffer: [], refreshing: false,
   // sesiones que terminaron sin que las vieras (bandeja de atención)
@@ -626,7 +626,7 @@ async function loadState() {
   try {
     const st = await rpc('state');
     Object.assign(S, {
-      accounts: st.accounts, sessions: st.sessions, sudo: st.sudo, defaults: st.defaults, favorites: st.favorites,
+      accounts: st.accounts, sessions: st.sessions, sudo: st.sudo, sudoSupported: st.sudoSupported !== false, platform: st.platform || '', defaults: st.defaults, favorites: st.favorites,
       ocModels: st.ocModels, hasCodex: st.hasCodex, hasAdapter: st.hasAdapter, home: st.home, defaultAccount: st.defaultAccount,
       mcpServers: st.mcpServers, prompts: st.prompts, schedules: st.schedules,
       remote: st.remote, remoteSeen: st.remoteSeen, service: st.service,
@@ -694,7 +694,8 @@ function scheduleSide() {
 
 function renderSide() {
   fill($('#top-actions'), 
-    S.sudo
+    !S.sudoSupported ? null
+      : S.sudo
       ? ib('unlock', 'sudo desbloqueado: clic para bloquear y olvidar la contraseña', async () => { await act('sudo_lock', {}, 'sudo bloqueado: contraseña olvidada'); }, 'on')
       : ib('lock', 'Desbloquear sudo', () => sudoModal()),
     ib('clock', 'Tareas programadas', schedulesModal, (S.schedules || []).some((x) => x.enabled) ? 'on' : ''),
@@ -2354,7 +2355,7 @@ function renderToolbar() {
   }
   const mc = mcpChip(s);
   if (mc) items.push(mc);
-  items.push(tchip({
+  if (S.sudoSupported) items.push(tchip({
     icon: 'key', label: 'sudo', on: o.sudo, color: 'var(--bad)', tip: o.sudo ? 'sudo permitido en esta sesión (clic para quitar)' : 'Permitir sudo en esta sesión',
     onClick: () => { if (!o.sudo && !S.sudo) sudoModal(); setting({ sudo: !o.sudo }); },
   }));
@@ -2510,7 +2511,7 @@ function slashItems(q) {
   const seen = new Set();
   const saved = (S.prompts || []).filter((p) => ('/' + p.name.toLowerCase()).startsWith(q.toLowerCase()))
     .map((p) => ({ label: '/' + p.name, desc: '★ ' + p.text.replace(/\s+/g, ' ').slice(0, 70), insert: p.text, whole: true }));
-  return [...saved, ...[...LOCAL_CMDS, ...S.commands].filter(([n]) => n.startsWith(q) && !seen.has(n) && seen.add(n)).slice(0, 50)
+  return [...saved, ...[...LOCAL_CMDS, ...S.commands].filter(([n]) => (S.sudoSupported || n !== '/sudo') && n.startsWith(q) && !seen.has(n) && seen.add(n)).slice(0, 50)
     .map(([n, d]) => ({ label: n, desc: d, insert: n + ' ', whole: true }))];
 }
 
@@ -2708,7 +2709,7 @@ async function captureScreen() {
   const pane = P();
   toast('Selecciona la zona de la pantalla (Esc cancela)');
   let r;
-  try { r = await rpc('screenshot'); } catch (e) { toast(e.message, 'err'); return; }
+  try { r = S.platform === 'windows' && window.orq?.screenshot ? await window.orq.screenshot() : await rpc('screenshot'); } catch (e) { toast(e.message, 'err'); return; }
   if (!r?.data) return;
   const bytes = Uint8Array.from(atob(r.data), (c) => c.charCodeAt(0));
   const i = S.panes.indexOf(pane);
@@ -2798,6 +2799,7 @@ async function handleLocal(text) {
       return true;
     }
     case '/sudo': {
+      if (!S.sudoSupported) { toast('sudo no existe en Windows', 'warn'); return true; }
       const b = onoff(arg) ?? !s?.opts.sudo;
       if (b && !S.sudo) sudoModal();
       await setting({ sudo: b });
@@ -3193,13 +3195,17 @@ function settingsModal() {
       h('div', { class: 'seg' }, [['ask', 'Preguntar'], ['background', 'Dejarlas en segundo plano'], ['quit', 'Detenerlas']].map(([k, l]) =>
         h('button', { class: 'opt' + (S.closeMode === k ? ' on' : ''), type: 'button', onclick: () => { window.__orqSetCloseMode(k); render(); } }, l))),
       h('div', { class: 'help' }, 'En segundo plano siguen trabajando y te avisan en el escritorio. Al abrir Orquesta las encuentras tal cual.')),
+    S.platform === 'windows' ? sec('Inicio con Windows',
+      h('div', { class: 'seg' }, [[true, 'Iniciar con Windows'], [false, 'No']].map(([k, l]) =>
+        h('button', { class: 'opt' + (S.autostart === k ? ' on' : ''), type: 'button', onclick: async () => { if (await act('autostart', { on: k })) { S.autostart = k; render(); } } }, l))),
+      h('div', { class: 'help' }, 'Arranca Orquesta en segundo plano al iniciar sesión (sin ventana), para que las tareas programadas y otras apps funcionen sin abrirla.')) : null,
     sec('Acceso desde otras apps (Puente)',
       h('div', { class: 'seg' }, [[true, 'Permitido'], [false, 'Desactivado']].map(([k, l]) =>
         h('button', { class: 'opt' + (!!S.remote?.enabled === k ? ' on' : ''), type: 'button', onclick: () => saveRemote({ enabled: k }) }, l))),
-      S.remote?.enabled ? h('div', { class: 'hstack' }, h('span', { class: 'lbl2' }, 'Sudo desde ahí'),
+      S.remote?.enabled && S.sudoSupported ? h('div', { class: 'hstack' }, h('span', { class: 'lbl2' }, 'Sudo desde ahí'),
         h('div', { class: 'seg' }, [[false, 'No'], [true, 'Sí']].map(([k, l]) =>
           h('button', { class: 'opt' + (!!S.remote.sudo === k ? ' on' : ''), type: 'button', onclick: () => saveRemote({ sudo: k }) }, l)))) : null,
-      h('div', { class: 'help' }, 'Solo apps de este computador con tu usuario, por un socket privado (no abre ningún puerto). '
+      h('div', { class: 'help' }, `Solo apps de este computador con tu usuario, por ${S.platform === 'windows' ? 'un canal con nombre privado' : 'un socket privado'} (no abre ningún puerto). `
         + (S.remoteSeen ? `Último uso: ${ago(S.remoteSeen)}. ` : '')
         + (S.service ? 'Orquesta sigue disponible para ellas aunque cierres la ventana; «Salir de Orquesta» lo corta.' : ''))),
     sec('Atajos',
@@ -3207,6 +3213,7 @@ function settingsModal() {
         .map(([k, l]) => h('div', { class: 'key' }, h('span', null, l), kbds(k))))),
   );
   render();
+  if (S.platform === 'windows' && S.autostart === undefined) rpc('autostart').then((v) => { S.autostart = !!v; render(); }).catch(() => {});
   const m = modal({
     title: 'Ajustes', width: 620, body,
     foot: footer('Guardar', async () => {
@@ -3444,10 +3451,13 @@ function newSessionModal(accountId, cwd) {
     fill(crumbs);
     if (l) {
       const parts = l.path.split('/').filter(Boolean);
-      crumbs.append(h('button', { type: 'button', onclick: () => browse('/') }, '/'));
+      // en Windows la raíz es la lista de unidades y la primera parte es «C:»
+      const drive = /^[A-Za-z]:$/.test(parts[0] || '');
+      const upTo = (i) => (drive ? parts.slice(0, i + 1).join('/') + (i === 0 ? '/' : '') : '/' + parts.slice(0, i + 1).join('/'));
+      crumbs.append(h('button', { type: 'button', onclick: () => browse('/') }, drive || S.platform === 'windows' ? 'Equipo' : '/'));
       parts.forEach((p, i) => {
         if (i) crumbs.append(h('span', { class: 'sep' }, '/'));
-        crumbs.append(h('button', { type: 'button', onclick: () => browse('/' + parts.slice(0, i + 1).join('/')) }, p));
+        crumbs.append(h('button', { type: 'button', onclick: () => browse(upTo(i)) }, p));
       });
     }
     fill(dirs, 
@@ -3518,7 +3528,7 @@ function newSessionModal(accountId, cwd) {
         h('div', { class: 'field' }, h('label', null, 'Contexto'), dropdown(COMPACT, f.autocompact, (v) => { f.autocompact = v; renderOpts(); }, { icon: 'layers' }))));
     }
     fill(togglesBox,
-      toggleRow('Permitir sudo', f.sudo, (v) => { f.sudo = v; renderOpts(); }, S.sudo ? 'sudo ya está desbloqueado' : 'Te pedirá la contraseña cuando haga falta'),
+      S.sudoSupported ? toggleRow('Permitir sudo', f.sudo, (v) => { f.sudo = v; renderOpts(); }, S.sudo ? 'sudo ya está desbloqueado' : 'Te pedirá la contraseña cuando haga falta') : null,
       toggleRow('Jefe', f.boss, (v) => { f.boss = v; renderOpts(); }, 'Puede crear y dirigir sesiones en otras cuentas'),
       f.listing?.git || f.listing?.inRepo
         ? toggleRow('Aislar en un worktree', f.worktree, (v) => { f.worktree = v; renderOpts(); }, 'Rama y carpeta propias: no choca con otras sesiones en el mismo repo')
@@ -3688,7 +3698,7 @@ function palette() {
     cur ? { label: (cur.opts.boss ? 'Desactivar' : 'Activar') + ' modo jefe', icon: 'crown', run: () => setting({ boss: !cur.opts.boss }) } : null,
     { label: 'Siguiente sesión que te necesita', icon: 'bell', desc: 'Ctrl J', run: nextAttention },
     { label: 'Actualizar el uso de las cuentas', icon: 'refresh', run: () => refreshUsage() },
-    { label: S.sudo ? 'Bloquear sudo' : 'Desbloquear sudo', icon: S.sudo ? 'lock' : 'unlock', run: () => (S.sudo ? act('sudo_lock', {}, 'sudo bloqueado') : sudoModal()) },
+    S.sudoSupported ? { label: S.sudo ? 'Bloquear sudo' : 'Desbloquear sudo', icon: S.sudo ? 'lock' : 'unlock', run: () => (S.sudo ? act('sudo_lock', {}, 'sudo bloqueado') : sudoModal()) } : null,
     { label: 'Añadir cuenta', icon: 'plus', run: () => accountModal() },
     { label: 'Conectar proveedores (OpenCode)', icon: 'plug', run: providersModal },
     { label: 'Ajustes', icon: 'sliders', run: settingsModal },

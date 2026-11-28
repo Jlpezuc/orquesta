@@ -2,15 +2,58 @@
 const { app, BrowserWindow, ipcMain, dialog, shell, clipboard, nativeTheme, Notification, Menu } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const http = require('http');
+const { spawn, spawnSync } = require('child_process');
 
 const arg = (k) => (process.argv.find((a) => a.startsWith(`--${k}=`)) || '').slice(k.length + 3);
-const URL_START = arg('orquesta-url');
-const ICON = arg('orquesta-icon');
-const DATA = arg('orquesta-data');
+const flag = (k) => process.argv.includes(`--${k}`);
+let URL_START = arg('orquesta-url');
+let ICON = arg('orquesta-icon');
+let DATA = arg('orquesta-data');
+let SERVICE = false; // el núcleo corre como servicio: sigue vivo aunque se cierre la ventana
+let selfLaunched = false; // esta ventana arrancó el núcleo (no la lanzó él): le toca cerrarlo al salir
+const NOTIFY = flag('orquesta-notify');
+
+// Windows: el instalador deja el núcleo en resources/orquesta-core.exe. Esta ventana lo arranca (o se conecta al que ya
+// corre) con `orquesta-core ensure-core`, que imprime la URL con su token. Con el núcleo lanzando la ventana (Linux o
+// `orquesta-core` desde una terminal) ya viene todo en los argumentos.
+const CORE = process.env.ORQUESTA_CORE || (process.resourcesPath ? path.join(process.resourcesPath, 'orquesta-core.exe') : '');
+const hasCore = process.platform === 'win32' && CORE && fs.existsSync(CORE);
+if (hasCore && flag('orquesta-autostart')) {
+  // Inicio de sesión de Windows: solo asegura el núcleo en segundo plano, sin ventana.
+  try { spawn(CORE, ['--service'], { detached: true, stdio: 'ignore', windowsHide: true }).unref(); } catch (_) {}
+  app.exit(0);
+} else if (hasCore && !URL_START && !NOTIFY) {
+  const r = spawnSync(CORE, ['ensure-core'], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+  try {
+    const info = JSON.parse((r.stdout || '').trim().split(/\r?\n/).pop());
+    URL_START = info.url; ICON = info.icon; DATA = info.data; SERVICE = !!info.service; selfLaunched = true;
+  } catch (_) {
+    app.whenReady().then(() => {
+      dialog.showErrorBox('Orquesta', 'No se pudo arrancar el núcleo de Orquesta.\n' + ((r.stderr || r.error || '') + '').slice(0, 600) + '\nMira core.log en %LOCALAPPDATA%\\orquesta.');
+      app.exit(1);
+    });
+  }
+}
 const ORIGIN = URL_START ? new URL(URL_START).origin : '';
 
 if (DATA) app.setPath('userData', DATA);
 app.setName('Orquesta');
+// Windows agrupa la barra de tareas y los avisos por este identificador (el mismo que el instalador).
+app.setAppUserModelId('com.jlpezuc.orquesta');
+
+// Cierra el núcleo cuando esta ventana lo lanzó ella misma y el usuario eligió salir del todo.
+function quitCore() {
+  return new Promise((resolve) => {
+    try {
+      const k = new URL(URL_START).searchParams.get('k') || '';
+      const req = http.request(`${ORIGIN}/api/quit`, { method: 'POST', headers: { 'x-orquesta-ui': k, 'content-length': 0 } }, (r) => { r.resume(); r.on('end', resolve); });
+      req.on('error', resolve);
+      req.setTimeout(3000, () => { req.destroy(); resolve(); });
+      req.end();
+    } catch (_) { resolve(); }
+  });
+}
 
 // Tema elegido en la interfaz ('system' | 'light' | 'dark'). Se guarda aquí también para que la
 // ventana, sus diálogos y el primer pintado salgan ya con el tema correcto, sin destellos.
@@ -119,6 +162,7 @@ function create() {
       code = 10;
     }
     closing = true;
+    if (selfLaunched && code === 0 && !SERVICE) await quitCore();
     app.exit(code);
   });
   win.on('closed', () => { win = null; });
@@ -143,6 +187,12 @@ ipcMain.handle('clipboard-image', () => {
   const img = clipboard.readImage();
   if (!img.isEmpty()) return { media_type: 'image/png', data: img.toPNG().toString('base64') };
   // archivos copiados en el gestor de archivos: sus rutas
+  if (process.platform === 'win32') {
+    try {
+      const f = clipboard.readBuffer('FileNameW').toString('ucs2').replace(/\0+$/, '');
+      if (f) return { paths: [f.replace(/\\/g, '/')] };
+    } catch (_) {}
+  }
   const uris = clipboard.read('text/uri-list') || clipboard.read('x-special/gnome-copied-files') || '';
   const paths = uris.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.startsWith('file://'))
     .map((u) => { try { return decodeURIComponent(new URL(u).pathname); } catch { return null; } }).filter(Boolean);
@@ -150,6 +200,24 @@ ipcMain.handle('clipboard-image', () => {
 });
 // «Salir de Orquesta» desde la interfaz: el núcleo ya se está cerrando.
 ipcMain.handle('quit', () => { app.exit(0); });
+// Captura con recorte (Windows): abre la herramienta de recortes del sistema, que deja la imagen en el portapapeles.
+ipcMain.handle('screenshot', async () => {
+  if (process.platform !== 'win32') throw new Error('La captura con recorte la hace el sistema');
+  const crypto = require('crypto');
+  const sig = () => { const i = clipboard.readImage(); return i.isEmpty() ? '' : crypto.createHash('md5').update(i.toBitmap()).digest('hex'); };
+  const before = sig();
+  await shell.openExternal('ms-screenclip:');
+  for (let i = 0; i < 150; i++) { // hasta 60 s
+    await new Promise((r) => setTimeout(r, 400));
+    const now = sig();
+    if (now && now !== before) {
+      const img = clipboard.readImage();
+      if (win) { win.show(); win.focus(); }
+      return { media_type: 'image/png', data: img.toPNG().toString('base64') };
+    }
+  }
+  return null;
+});
 // «Cerrar ventana» desde la interfaz (sesiones en segundo plano).
 ipcMain.handle('hide', () => { app.exit(10); });
 ipcMain.handle('zoom', (_e, d) => {
@@ -172,9 +240,20 @@ ipcMain.handle('notify', (_e, title, body, sid) => {
   return true;
 });
 
-if (!URL_START) {
-  console.error('Falta --orquesta-url (ejecuta «orquesta», no Electron directamente).');
-  app.quit();
+if (NOTIFY) {
+  // Modo aviso (Windows, sin ventana abierta): muestra una notificación nativa. Código 12 = el usuario la pulsó.
+  app.whenReady().then(() => {
+    if (!Notification.isSupported()) return app.exit(0);
+    const n = new Notification({ title: arg('orquesta-title'), body: arg('orquesta-body'), icon: ICON || undefined, silent: false });
+    n.on('click', () => app.exit(12));
+    n.on('close', () => app.exit(0));
+    n.on('failed', () => app.exit(0));
+    n.show();
+    setTimeout(() => app.exit(0), 30000);
+  });
+} else if (!URL_START) {
+  if (!hasCore) console.error('Falta --orquesta-url (ejecuta «orquesta», no Electron directamente).');
+  if (!hasCore) app.quit();
 } else if (!app.requestSingleInstanceLock()) {
   app.exit(11); // ya hay una ventana abierta: se enfoca esa
 } else {

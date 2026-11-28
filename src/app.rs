@@ -1,4 +1,5 @@
 //! Estado central: cuentas, sesiones vivas del CLI, uso y sudo.
+use crate::platform::NoWindow;
 use crate::config::{self, Account, Config};
 use crate::history::{self, HistCache};
 use anyhow::{Result, anyhow, bail};
@@ -109,6 +110,7 @@ pub struct App {
     /// Token de la interfaz de esta ejecución (la ventana lo canjea por una cookie).
     pub ui_token: String,
     pub exe: PathBuf,
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub bin_dir: PathBuf,
     pub sessions: Mutex<HashMap<String, Arc<Live>>>,
     pub meta: Mutex<HashMap<String, SessionOpts>>,
@@ -155,7 +157,7 @@ impl App {
         let state = config::state_dir();
         let bin_dir = state.join("bin");
         std::fs::create_dir_all(bin_dir.join("shim"))?;
-        install_helpers(&bin_dir, &exe)?;
+        crate::platform::install_helpers(&bin_dir, &exe)?;
         let (tx, _) = broadcast::channel(4096);
         let secret = uuid::Uuid::new_v4().simple().to_string();
         Ok(Arc::new(App {
@@ -288,7 +290,7 @@ impl App {
         }
         let bin = self.cfg.read().unwrap().bin();
         let mut cmd = Command::new(bin);
-        cmd.args(["auth", "status", "--json"]).stdin(Stdio::null());
+        cmd.args(["auth", "status", "--json"]).stdin(Stdio::null()).no_window();
         acc.apply_env(&mut cmd)?;
         let out = tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await??;
         let v: Value = serde_json::from_slice(&out.stdout).map_err(|_| {
@@ -326,7 +328,8 @@ impl App {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .kill_on_drop(true)
+        .no_window();
         acc.apply_env(&mut cmd)?;
         let out = tokio::time::timeout(std::time::Duration::from_secs(90), cmd.output()).await??;
         let mut got = false;
@@ -491,14 +494,17 @@ impl App {
         if !cwd.is_dir() {
             bail!("la carpeta no existe: {}", cwd.display());
         }
-        opts.cwd = cwd.to_string_lossy().to_string();
+        opts.cwd = crate::platform::slash(&cwd);
+        if opts.sudo && !crate::platform::SUDO {
+            bail!("{}", crate::platform::NO_SUDO);
+        }
         if opts.want_worktree {
             let name = opts.name.clone().unwrap_or_else(|| "tarea".into());
             let (work, branch, repo) = crate::git::create_worktree(&opts.cwd, &name)?;
-            opts.cwd = work.to_string_lossy().to_string();
+            opts.cwd = crate::platform::slash(&work);
             opts.worktree = Some(opts.cwd.clone());
             opts.branch = Some(branch);
-            opts.repo = Some(repo.to_string_lossy().to_string());
+            opts.repo = Some(crate::platform::slash(&repo));
         }
         let acc = self.account(&opts.account)?;
         let claude_alias = ["fable", "opus", "sonnet", "haiku"].iter().any(|m| opts.model.starts_with(m));
@@ -690,9 +696,10 @@ impl App {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .kill_on_drop(true)
+            .no_window();
         acc.apply_env(&mut cmd)?;
-        cmd.envs(crate::extra::desktop_env());
+        cmd.envs(crate::platform::desktop_env());
         if opts.sudo {
             self.apply_sudo_env(&mut cmd, l);
         }
@@ -756,6 +763,11 @@ impl App {
         *c
     }
 
+    /// En Windows no hay sudo: nada que preparar.
+    #[cfg(not(unix))]
+    pub(crate) fn apply_sudo_env(&self, _cmd: &mut Command, _l: &Live) {}
+
+    #[cfg(unix)]
     pub(crate) fn apply_sudo_env(&self, cmd: &mut Command, l: &Live) {
         let port = self.cfg.read().unwrap().port;
         let path = std::env::var("PATH").unwrap_or_default();
@@ -1122,6 +1134,9 @@ impl App {
             new.autocompact = s("autocompact").filter(|x| !x.is_empty() && x != "default");
         }
         if let Some(b) = patch.get("sudo").and_then(|x| x.as_bool()) {
+            if b && !crate::platform::SUDO {
+                bail!("{}", crate::platform::NO_SUDO);
+            }
             new.sudo = b;
         }
         if let Some(b) = patch.get("boss").and_then(|x| x.as_bool()) {
@@ -1189,6 +1204,9 @@ impl App {
     // ------------------------------------------------------------- sudo
 
     pub async fn sudo_unlock(&self, pw: &str) -> Result<()> {
+        if !crate::platform::SUDO {
+            bail!("{}", crate::platform::NO_SUDO);
+        }
         let mut child = Command::new("sudo")
             .args(["-S", "-k", "-v", "-p", ""])
             .stdin(Stdio::piped())
@@ -1253,7 +1271,7 @@ pub async fn notify_when_windowless(app: Arc<App>) {
         let title_of = |s: &Value| -> String {
             s["opts"]["name"].as_str().map(String::from).unwrap_or_else(|| {
                 let cwd = s["opts"]["cwd"].as_str().unwrap_or("");
-                cwd.rsplit('/').next().unwrap_or(cwd).to_string()
+                cwd.rsplit(['/', '\\']).next().unwrap_or(cwd).to_string()
             })
         };
         match v["t"].as_str() {
@@ -1281,35 +1299,5 @@ pub async fn notify_when_windowless(app: Arc<App>) {
 }
 
 fn desktop_notify(app: &App, title: &str, body: &str) {
-    let (title, body, exe) = (title.to_string(), body.to_string(), app.exe.clone());
-    let icon = config::state_dir().join("electron/icon.png");
-    std::thread::spawn(move || {
-        let out = std::process::Command::new("notify-send")
-            .envs(crate::extra::desktop_env())
-            .args(["-a", "Orquesta", "-i"])
-            .arg(&icon)
-            .args(["--wait", "-A", "open=Abrir", &title, &body])
-            .stdin(Stdio::null())
-            .output();
-        if let Ok(o) = out {
-            if String::from_utf8_lossy(&o.stdout).trim() == "open" {
-                let _ = std::process::Command::new(exe).envs(crate::extra::desktop_env()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-            }
-        }
-    });
-}
-
-fn install_helpers(bin_dir: &std::path::Path, exe: &std::path::Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let askpass = bin_dir.join("askpass");
-    std::fs::write(&askpass, format!("#!/bin/sh\nexec '{}' askpass \"$@\"\n", exe.display()))?;
-    std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o755))?;
-    let real = ["/usr/bin/sudo", "/bin/sudo", "/usr/local/bin/sudo"]
-        .into_iter()
-        .find(|p| std::path::Path::new(p).exists())
-        .unwrap_or("/usr/bin/sudo");
-    let shim = bin_dir.join("shim/sudo");
-    std::fs::write(&shim, format!("#!/bin/sh\nexec {real} -A \"$@\"\n"))?;
-    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755))?;
-    Ok(())
+    crate::platform::notify(&app.exe, title, body);
 }

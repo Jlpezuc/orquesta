@@ -41,7 +41,7 @@ pub fn create(app: Arc<crate::app::App>, owner: &str, cwd: &str, cols: u16, rows
         anyhow::bail!("la carpeta no existe: {}", dir.display());
     }
     let pair = native_pty_system().openpty(PtySize { rows: rows.max(2), cols: cols.max(10), pixel_width: 0, pixel_height: 0 })?;
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
+    let (shell, name) = crate::platform::default_shell();
     let mut cmd = CommandBuilder::new(&shell);
     cmd.cwd(&dir);
     cmd.env("TERM", "xterm-256color");
@@ -53,12 +53,11 @@ pub fn create(app: Arc<crate::app::App>, owner: &str, cwd: &str, cols: u16, rows
     let mut reader = pair.master.try_clone_reader()?;
     let writer = pair.master.take_writer()?;
     let id = uuid::Uuid::new_v4().simple().to_string();
-    let name = shell.rsplit('/').next().unwrap_or("shell").to_string();
     let (tx, _) = broadcast::channel(1024);
     let t = Arc::new(Term {
         id: id.clone(),
         owner: owner.to_string(),
-        cwd: dir.to_string_lossy().to_string(),
+        cwd: crate::platform::slash(&dir),
         title: name,
         created: crate::app::now(),
         master: Mutex::new(pair.master),

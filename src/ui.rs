@@ -201,7 +201,7 @@ pub async fn dispatch(app: &Arc<App>, method: &str, b: Value) -> Result<Value> {
         }
         "retitle" => retitle(app, &app.own_id(&s(&b, "id"))).await,
         "sudo_unlock" => app.sudo_unlock(&s(&b, "pw")).await.map(|_| json!(true)),
-        "clone" => ops::git_clone(&s(&b, "url"), &s(&b, "parent")).await.map(|p| json!(p)),
+        "clone" => ops::git_clone(&s(&b, "url"), &s(&b, "parent")).await.map(|p| json!(crate::platform::slash(&p))),
         _ => {
             let (app, method) = (app.clone(), method.to_string());
             tokio::task::spawn_blocking(move || call(&app, &method, &b)).await.unwrap_or_else(|e| Err(anyhow!("{e}")))
@@ -248,6 +248,8 @@ fn state(app: &App) -> Value {
         "accounts": accounts(app),
         "sessions": app.sessions_json(),
         "sudo": app.sudo_pw.lock().unwrap().is_some(),
+        "sudoSupported": crate::platform::SUDO,
+        "platform": crate::platform::name(),
         "defaults": cfg.defaults,
         "favorites": cfg.favorites,
         "defaultAccount": cfg.default_account,
@@ -260,7 +262,7 @@ fn state(app: &App) -> Value {
         "remote": cfg.remote,
         "remoteSeen": crate::api::last_seen(),
         "service": app.service,
-        "home": config::home(),
+        "home": crate::platform::slash(&config::home()),
         "now": now(),
     })
 }
@@ -517,11 +519,18 @@ fn call(app: &Arc<App>, method: &str, b: &Value) -> Result<Value> {
             let l = ops::list_dir(&s(b, "path"), b["hidden"] == true)?;
             let in_repo = git::root(&l.path).is_some();
             json!({
-                "path": l.path, "parent": l.parent, "git": l.git, "inRepo": in_repo,
-                "dirs": l.dirs.into_iter().map(|(n, p, g)| json!({"name": n, "path": p, "git": g})).collect::<Vec<_>>(),
+                "path": crate::platform::slash(&l.path), "parent": l.parent.as_deref().map(crate::platform::slash), "git": l.git, "inRepo": in_repo,
+                "dirs": l.dirs.into_iter().map(|(n, p, g)| json!({"name": n, "path": crate::platform::slash(&p), "git": g})).collect::<Vec<_>>(),
             })
         }
-        "mkdir" => json!(ops::mkdir(&s(b, "parent"), &s(b, "name"))?),
+        "mkdir" => json!(crate::platform::slash(&ops::mkdir(&s(b, "parent"), &s(b, "name"))?)),
+        "autostart" => {
+            // arranque con el sistema (solo Windows): sin `on` devuelve el estado; con `on` lo cambia
+            if let Some(on) = b["on"].as_bool() {
+                crate::platform::autostart_set(on)?;
+            }
+            json!(crate::platform::autostart_get())
+        }
         "sudo_lock" => {
             app.sudo_lock();
             json!(true)
@@ -537,28 +546,30 @@ fn call(app: &Arc<App>, method: &str, b: &Value) -> Result<Value> {
 
 /// Abre una terminal para un paso interactivo (iniciar sesión, instalar). Solo acciones conocidas.
 fn terminal(app: &App, b: &Value) -> Result<()> {
+    use crate::platform::{open_terminal, term_line};
     let cfg = app.cfg.read().unwrap().clone();
-    let q = |p: &std::path::Path| format!("'{}'", p.display().to_string().replace('\'', "'\\''"));
-    let cmd = match s(b, "what").as_str() {
-        "setup_token" => format!("{} setup-token", q(&cfg.bin())),
+    let p = |p: &std::path::Path| p.display().to_string();
+    let line = match s(b, "what").as_str() {
+        "setup_token" => term_line(&[], &p(&cfg.bin()), &["setup-token"]),
+        "install_codex" if cfg!(windows) => "npm install -g @openai/codex @zed-industries/codex-acp".into(),
         "install_codex" => "npm install -g --prefix ~/.local @openai/codex @zed-industries/codex-acp".into(),
         "codex_login" => {
             let acc = app.account(&s(b, "id"))?;
             let home = acc.codex_home();
             std::fs::create_dir_all(&home)?;
             let codex = cfg.codex().unwrap_or_else(|| "codex".into());
-            format!("CODEX_HOME={} {} login", q(&home), q(&codex))
+            term_line(&[("CODEX_HOME", p(&home))], &p(&codex), &["login"])
         }
         "provider" => {
-            let p = s(b, "provider");
-            if !["openai", "deepseek", "openrouter", "groq", "google", "mistral", "xai", "anthropic"].contains(&p.as_str()) {
+            let prov = s(b, "provider");
+            if !["openai", "deepseek", "openrouter", "groq", "google", "mistral", "xai", "anthropic"].contains(&prov.as_str()) {
                 bail!("proveedor desconocido");
             }
-            format!("{} auth login {p}", q(&cfg.opencode()))
+            term_line(&[], &p(&cfg.opencode()), &["auth", "login", &prov])
         }
         _ => bail!("acción desconocida"),
     };
-    open_terminal(&cmd)
+    open_terminal(&line)
 }
 
 /// Abre la carpeta de una sesión en una terminal, el editor o el gestor de archivos.
@@ -567,59 +578,5 @@ fn open_in(what: &str, cwd: &str) -> Result<()> {
     if !dir.is_dir() {
         bail!("la carpeta no existe");
     }
-    let spawn = |bin: &str, args: &[&str]| -> Result<()> {
-        std::process::Command::new(bin)
-            .envs(crate::extra::desktop_env())
-            .args(args)
-            .current_dir(&dir)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()?;
-        Ok(())
-    };
-    let d = dir.to_string_lossy().to_string();
-    match what {
-        "terminal" => {
-            for (bin, args) in [
-                ("konsole", vec!["--workdir", d.as_str()]),
-                ("kitty", vec!["--directory", d.as_str()]),
-                ("alacritty", vec!["--working-directory", d.as_str()]),
-                ("gnome-terminal", vec!["--working-directory", d.as_str()]),
-                ("xterm", vec![]),
-            ] {
-                if config::which(bin).is_some() {
-                    return spawn(bin, &args);
-                }
-            }
-            bail!("no encontré una terminal")
-        }
-        "editor" => {
-            for bin in ["code", "codium", "cursor", "zed", "kate", "gnome-text-editor"] {
-                if config::which(bin).is_some() {
-                    return spawn(bin, &[d.as_str()]);
-                }
-            }
-            bail!("no encontré un editor (code, zed, kate…)")
-        }
-        "files" => spawn("xdg-open", &[d.as_str()]),
-        _ => bail!("destino desconocido"),
-    }
-}
-
-fn open_terminal(cmd: &str) -> Result<()> {
-    let line = format!("{cmd}; echo; read -p 'Listo. Pulsa Enter para cerrar…' _");
-    for (bin, args) in [
-        ("konsole", vec!["-e", "bash", "-c"]),
-        ("alacritty", vec!["-e", "bash", "-c"]),
-        ("kitty", vec!["bash", "-c"]),
-        ("gnome-terminal", vec!["--", "bash", "-c"]),
-        ("xterm", vec!["-e", "bash", "-c"]),
-    ] {
-        if config::which(bin).is_some() {
-            std::process::Command::new(bin).envs(crate::extra::desktop_env()).args(args).arg(&line).spawn()?;
-            return Ok(());
-        }
-    }
-    bail!("no encontré una terminal (konsole, alacritty, kitty…)")
+    crate::platform::open_in(what, &dir)
 }

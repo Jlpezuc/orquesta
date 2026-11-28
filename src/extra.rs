@@ -2,6 +2,7 @@
 //! tareas programadas, lectura de archivos para el visor e importación de MCP.
 use crate::app::{App, now};
 use crate::config::{self, McpServer};
+use crate::platform::NoWindow;
 use anyhow::{Result, anyhow, bail};
 use base64::Engine;
 use serde_json::{Value, json};
@@ -15,7 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 fn git(repo: &Path) -> Command {
     let mut c = Command::new("git");
-    c.arg("-C").arg(repo).stdin(Stdio::null()).env("LC_ALL", "C").env("GIT_TERMINAL_PROMPT", "0");
+    c.no_window().arg("-C").arg(repo).stdin(Stdio::null()).env("LC_ALL", "C").env("GIT_TERMINAL_PROMPT", "0");
     c
 }
 
@@ -226,10 +227,7 @@ pub fn usage_history(account: &str, days: u64) -> Vec<Value> {
 
 /// (año·día, hora, minuto, día de la semana 0=domingo) en hora local.
 fn local(t: u64) -> (i64, u32, u32, u32) {
-    let tt = t as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe { libc::localtime_r(&tt, &mut tm) };
-    ((tm.tm_year as i64) * 400 + tm.tm_yday as i64, tm.tm_hour as u32, tm.tm_min as u32, tm.tm_wday as u32)
+    crate::platform::local_time(t)
 }
 
 /// Momento (epoch) de hoy a la hora hh:mm local.
@@ -314,8 +312,8 @@ pub async fn scheduler(app: Arc<App>) {
 
 /// Lee un archivo para el visor: texto (hasta 2 MB), imagen (base64, hasta 10 MB) o binario.
 pub fn read_file(cwd: &str, path: &str) -> Result<Value> {
-    let p = if path.starts_with('/') || path.starts_with('~') { config::expand(path) } else { config::expand(cwd).join(path) };
-    let p = p.canonicalize().map_err(|_| anyhow!("no existe: {path}"))?;
+    let p = if path.starts_with('/') || path.starts_with('~') || Path::new(path).is_absolute() { config::expand(path) } else { config::expand(cwd).join(path) };
+    let p = crate::platform::simplify(&p.canonicalize().map_err(|_| anyhow!("no existe: {path}"))?);
     let meta = std::fs::metadata(&p)?;
     if meta.is_dir() {
         bail!("es una carpeta");
@@ -332,7 +330,7 @@ pub fn read_file(cwd: &str, path: &str) -> Result<Value> {
         "ico" => "image/x-icon",
         _ => "",
     };
-    let base = json!({"path": p, "size": size, "app": default_app(&p), "mtime": meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs())});
+    let base = json!({"path": crate::platform::slash(&p), "size": size, "app": crate::platform::default_app(&p), "mtime": meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs())});
     let mut v = base;
     if !mime.is_empty() {
         if size > 10 * 1024 * 1024 {
@@ -457,104 +455,21 @@ pub fn puente_account(id: &str) -> Option<String> {
 
 // ================================================================ abrir archivos fuera de Orquesta
 
-fn file_uri(p: &Path) -> String {
-    let mut s = String::from("file://");
-    for b in p.to_string_lossy().as_bytes() {
-        match *b {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => s.push(*b as char),
-            _ => s.push_str(&format!("%{b:02X}")),
-        }
-    }
-    s
-}
-
-/// Variables del escritorio que le faltan al núcleo si arrancó (como servicio) antes de iniciar sesión.
-pub fn desktop_env() -> Vec<(String, String)> {
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some() {
-        return vec![];
-    }
-    const KEYS: &[&str] = &["WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE", "XDG_DATA_DIRS", "KDE_FULL_SESSION",
-        "KDE_SESSION_VERSION", "SSH_AUTH_SOCK"];
-    let Ok(o) = Command::new("systemctl").args(["--user", "show-environment"]).stdin(Stdio::null()).stderr(Stdio::null()).output() else {
-        return vec![];
-    };
-    String::from_utf8_lossy(&o.stdout)
-        .lines()
-        .filter_map(|l| l.split_once('='))
-        .filter(|(k, v)| KEYS.contains(k) && !v.starts_with('$') && std::env::var_os(k).is_none())
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect()
-}
-
-fn quiet(bin: &str) -> Command {
-    let mut c = Command::new(bin);
-    c.envs(desktop_env());
-    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    c
-}
-
-/// Archivos que «abrir» ejecutaría en vez de mostrar: mejor no abrirlos con un clic.
-fn runs_code(p: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    matches!(ext.as_str(), "desktop" | "appimage" | "exe" | "msi" | "bat" | "cmd" | "jar")
-        || std::fs::metadata(p).map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false)
-}
-
-/// Nombre de la app que abre el archivo por defecto (p. ej. «Okular»), si se puede saber.
-pub fn default_app(p: &Path) -> Option<String> {
-    if runs_code(p) {
-        return None;
-    }
-    let out = |args: &[&str]| -> Option<String> {
-        let o = Command::new("xdg-mime").args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
-        let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-        (!s.is_empty()).then_some(s)
-    };
-    let mime = out(&["query", "filetype", &p.to_string_lossy()])?;
-    let desktop = out(&["query", "default", &mime])?;
-    let mut dirs = vec![config::home().join(".local/share/applications")];
-    let data = std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
-    dirs.extend(data.split(':').filter(|d| !d.is_empty()).map(|d| PathBuf::from(d).join("applications")));
-    for d in dirs {
-        let Ok(txt) = std::fs::read_to_string(d.join(&desktop)) else { continue };
-        let name = |key: &str| txt.lines().find_map(|l| l.strip_prefix(key)).map(|s| s.trim().to_string());
-        if let Some(n) = name("Name[es]=").or_else(|| name("Name=")) {
-            return Some(n);
-        }
-    }
-    Some(desktop.trim_end_matches(".desktop").rsplit('.').next().unwrap_or(&desktop).to_string())
-}
-
 /// `default`: abre el archivo con su app predeterminada. `reveal`: lo muestra seleccionado en el gestor de archivos.
 pub fn open_file(cwd: &str, path: &str, how: &str) -> Result<()> {
-    let p = if path.starts_with('/') || path.starts_with('~') { config::expand(path) } else { config::expand(cwd).join(path) };
-    let p = p.canonicalize().map_err(|_| anyhow!("no existe: {path}"))?;
+    let p = if path.starts_with('/') || path.starts_with('~') || Path::new(path).is_absolute() { config::expand(path) } else { config::expand(cwd).join(path) };
+    let p = crate::platform::simplify(&p.canonicalize().map_err(|_| anyhow!("no existe: {path}"))?);
     match how {
         "default" => {
             if p.is_dir() {
                 bail!("es una carpeta");
             }
-            if runs_code(&p) {
+            if crate::platform::runs_code(&p) {
                 bail!("es un ejecutable: por seguridad no se abre con un clic; usa «Mostrar en el explorador»");
             }
-            quiet("xdg-open").arg(&p).spawn()?;
+            crate::platform::open_default(&p)?;
         }
-        "reveal" => {
-            // estándar freedesktop (Dolphin, Nautilus, Nemo, Thunar…): abre la carpeta con el archivo seleccionado
-            let ok = quiet("gdbus")
-                .args(["call", "--session", "--dest", "org.freedesktop.FileManager1", "--object-path",
-                    "/org/freedesktop/FileManager1", "--method", "org.freedesktop.FileManager1.ShowItems"])
-                .arg(format!("['{}']", file_uri(&p)))
-                .arg("")
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if !ok {
-                let dir = if p.is_dir() { p.clone() } else { p.parent().map(Path::to_path_buf).unwrap_or(p.clone()) };
-                quiet("xdg-open").arg(dir).spawn()?;
-            }
-        }
+        "reveal" => crate::platform::reveal(&p)?,
         _ => bail!("acción desconocida"),
     }
     Ok(())
@@ -562,32 +477,10 @@ pub fn open_file(cwd: &str, path: &str, how: &str) -> Result<()> {
 
 // ================================================================ captura de pantalla
 
-/// Pide al usuario una región de la pantalla (Spectacle en KDE; grim+slurp o gnome-screenshot como
-/// alternativa) y la devuelve como PNG en base64. `null` si la cancela.
+/// Pide al usuario una región de la pantalla y la devuelve como PNG en base64 (`null` si la cancela).
+/// En Linux: Spectacle, grim+slurp o gnome-screenshot; en Windows la hace la ventana de Electron.
 pub fn screenshot() -> Result<Value> {
-    let out = std::env::temp_dir().join(format!("orquesta-captura-{}.png", uuid::Uuid::new_v4().simple()));
-    let o = out.to_string_lossy().to_string();
-    let status = if config::which("spectacle").is_some() {
-        quiet("spectacle").args(["--region", "--background", "--nonotify", "--output", &o]).status()?
-    } else if config::which("grim").is_some() && config::which("slurp").is_some() {
-        let region = Command::new("slurp").stdin(Stdio::null()).stderr(Stdio::null()).output()?;
-        if !region.status.success() {
-            return Ok(Value::Null);
-        }
-        let g = String::from_utf8_lossy(&region.stdout).trim().to_string();
-        quiet("grim").args(["-g", &g, &o]).status()?
-    } else if config::which("gnome-screenshot").is_some() {
-        quiet("gnome-screenshot").args(["-a", "-f", &o]).status()?
-    } else {
-        bail!("no encontré una herramienta de capturas (spectacle, grim+slurp o gnome-screenshot)");
-    };
-    let data = std::fs::read(&out).ok().filter(|d| !d.is_empty());
-    let _ = std::fs::remove_file(&out);
-    match data {
-        Some(d) => Ok(json!({"media_type": "image/png", "data": base64::engine::general_purpose::STANDARD.encode(d)})),
-        None if status.success() => Ok(Value::Null), // cancelada
-        None => bail!("la captura falló"),
-    }
+    crate::platform::screenshot()
 }
 
 // ================================================================ títulos automáticos
@@ -726,7 +619,8 @@ async fn title_with(app: &App, acc: &config::Account, prompt: &str) -> Result<St
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true);
+        .kill_on_drop(true)
+        .no_window();
     acc.apply_env(&mut cmd)?;
     let mut child = cmd.spawn()?;
     {

@@ -1,5 +1,6 @@
 //! Git para el panel de cambios: estado, diff, commit, push, PR y worktrees aislados por sesión.
 use crate::config;
+use crate::platform::NoWindow;
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -9,7 +10,7 @@ const MAX_DIFF: usize = 600 * 1024;
 
 fn git(cwd: &Path) -> Command {
     let mut c = Command::new("git");
-    c.arg("-C")
+    c.no_window().arg("-C")
         .arg(cwd)
         .stdin(Stdio::null())
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -225,7 +226,7 @@ pub fn pr(cwd: &str, title: &str, body: &str) -> Result<String> {
     let gh = config::which("gh").ok_or_else(|| anyhow!("falta el CLI gh (GitHub)"))?;
     push(cwd)?;
     let mut cmd = Command::new(gh);
-    cmd.current_dir(&repo).stdin(Stdio::null()).env("GH_PROMPT_DISABLED", "1").args(["pr", "create"]);
+    cmd.no_window().current_dir(&repo).stdin(Stdio::null()).env("GH_PROMPT_DISABLED", "1").args(["pr", "create"]);
     if title.trim().is_empty() {
         cmd.arg("--fill");
     } else {
@@ -288,7 +289,7 @@ pub fn files(cwd: &str) -> Vec<String> {
                     stack.push((p, depth + 1));
                 }
             } else if let Ok(rel) = p.strip_prefix(&cwd) {
-                out.push(rel.to_string_lossy().to_string());
+                out.push(crate::platform::slash(rel));
                 if out.len() >= 5000 {
                     return out;
                 }

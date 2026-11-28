@@ -2,6 +2,7 @@
 use crate::app::{App, Live, SessionOpts, now};
 use crate::config::{self, Account, Defaults};
 use crate::history::{self, HistItem};
+use crate::platform::NoWindow;
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -70,25 +71,9 @@ pub struct ChildRow {
     pub children: usize,
 }
 
-/// Mueve un archivo o carpeta a la papelera (gio/kioclient; si no hay, a ~/.local/share/Trash).
+/// Mueve un archivo o carpeta a la papelera (Linux: gio/kioclient o ~/.local/share/Trash; Windows: Papelera de reciclaje).
 pub fn trash(p: &std::path::Path) -> Result<()> {
-    for (bin, args) in [("gio", vec!["trash"]), ("kioclient", vec!["move"])] {
-        if config::which(bin).is_some() {
-            let mut cmd = std::process::Command::new(bin);
-            cmd.args(&args).arg(p);
-            if bin == "kioclient" {
-                cmd.arg("trash:/");
-            }
-            if cmd.status().map(|s| s.success()).unwrap_or(false) {
-                return Ok(());
-            }
-        }
-    }
-    let dir = config::home().join(".local/share/Trash/files");
-    std::fs::create_dir_all(&dir)?;
-    let name = p.file_name().ok_or_else(|| anyhow!("ruta inválida"))?;
-    std::fs::rename(p, dir.join(name))?;
-    Ok(())
+    crate::platform::trash(p)
 }
 
 impl App {
@@ -216,7 +201,7 @@ impl App {
         let s = |k: &str| b.get(k).and_then(|x| x.as_str()).filter(|x| !x.is_empty()).map(String::from);
         SessionOpts {
             account: s("account").or(cfg.default_account.clone()).unwrap_or_default(),
-            cwd: s("cwd").unwrap_or_else(|| config::home().to_string_lossy().to_string()),
+            cwd: s("cwd").unwrap_or_else(|| crate::platform::slash(&config::home())),
             model: s("model").unwrap_or(cfg.defaults.model.clone()),
             effort: s("effort").unwrap_or(cfg.defaults.effort.clone()),
             permission_mode: s("permission_mode").unwrap_or(cfg.defaults.permission_mode.clone()),
@@ -496,10 +481,10 @@ impl App {
         if let Some((acc, eid)) = acp {
             let cfg = self.cfg.read().unwrap().clone();
             let out = if acc.is_opencode() {
-                std::process::Command::new(cfg.opencode()).args(["session", "delete", &eid]).output()?
+                std::process::Command::new(cfg.opencode()).no_window().args(["session", "delete", &eid]).output()?
             } else {
                 let bin = cfg.codex().ok_or_else(|| anyhow!("no encuentro el comando codex"))?;
-                std::process::Command::new(bin).args(["delete", &eid]).env("CODEX_HOME", acc.codex_home()).output()?
+                std::process::Command::new(bin).no_window().args(["delete", &eid]).env("CODEX_HOME", acc.codex_home()).output()?
             };
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
             // si el motor ya no la tiene, solo falta olvidarla aquí
@@ -573,7 +558,22 @@ impl App {
     }
 }
 
+/// Windows no tiene una raíz única: «/» lista las unidades (C:/, D:/…).
+#[cfg(windows)]
+fn list_drives() -> DirListing {
+    let dirs = ('A'..='Z')
+        .map(|c| format!("{c}:/"))
+        .filter(|d| std::path::Path::new(d).exists())
+        .map(|d| (d.trim_end_matches('/').to_string(), PathBuf::from(&d), false))
+        .collect();
+    DirListing { path: PathBuf::from("/"), parent: None, git: false, dirs }
+}
+
 pub fn list_dir(path: &str, hidden: bool) -> Result<DirListing> {
+    #[cfg(windows)]
+    if matches!(path.trim(), "/" | "\\") {
+        return Ok(list_drives());
+    }
     let path = config::expand(if path.trim().is_empty() { "~" } else { path.trim() });
     let rd = std::fs::read_dir(&path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
     let mut dirs: Vec<(String, PathBuf, bool)> = rd
@@ -590,12 +590,14 @@ pub fn list_dir(path: &str, hidden: bool) -> Result<DirListing> {
         })
         .collect();
     dirs.sort_by_key(|d| d.0.to_lowercase());
-    Ok(DirListing { parent: path.parent().map(|p| p.to_path_buf()), git: path.join(".git").exists(), path, dirs })
+    // en Windows, por encima de una unidad (C:/) está la lista de unidades
+    let parent = path.parent().map(|p| p.to_path_buf()).or_else(|| cfg!(windows).then(|| PathBuf::from("/")));
+    Ok(DirListing { parent, git: path.join(".git").exists(), path, dirs })
 }
 
 pub fn mkdir(parent: &str, name: &str) -> Result<PathBuf> {
     let name = name.trim();
-    if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+    if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
         bail!("nombre inválido");
     }
     let p = config::expand(parent).join(name);
@@ -614,6 +616,7 @@ pub async fn git_clone(url: &str, parent: &str) -> Result<PathBuf> {
         bail!("ya existe {}", dest.display());
     }
     let out = tokio::process::Command::new("git")
+        .no_window()
         .args(["clone", "--", url])
         .arg(&dest)
         .env("GIT_TERMINAL_PROMPT", "0")

@@ -3,6 +3,7 @@
 //! para que la interfaz y el jefe los traten igual.
 use crate::app::{App, Live, SessionOpts};
 use crate::config::Account;
+use crate::platform::NoWindow;
 use crate::history::HistItem;
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -143,7 +144,11 @@ impl App {
     pub fn spawn_acp(self: &Arc<Self>, l: &Arc<Live>, acc: &Account, opts: SessionOpts) -> Result<()> {
         let mut cmd = if acc.is_codex() {
             let bin = self.cfg.read().unwrap().codex_acp().ok_or_else(|| {
-                anyhow::anyhow!("falta el adaptador codex-acp (npm install -g --prefix ~/.local @zed-industries/codex-acp)")
+                anyhow::anyhow!(if cfg!(windows) {
+                    "falta el adaptador codex-acp (npm install -g @zed-industries/codex-acp)"
+                } else {
+                    "falta el adaptador codex-acp (npm install -g --prefix ~/.local @zed-industries/codex-acp)"
+                })
             })?;
             let mut c = tokio::process::Command::new(bin);
             c.env("CODEX_HOME", acc.codex_home());
@@ -157,7 +162,8 @@ impl App {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .kill_on_drop(true)
+            .no_window();
         if opts.sudo {
             self.apply_sudo_env(&mut cmd, l);
         }
@@ -697,6 +703,7 @@ fn parse_time(s: &str) -> u64 {
 /// Lista las sesiones de un agente ACP (lo lanza un momento).
 pub fn list_sessions(bin: &std::path::Path, args: &[&str], env: &[(&str, std::path::PathBuf)]) -> Result<Vec<HistItem>> {
     let mut child = std::process::Command::new(bin)
+        .no_window()
         .args(args)
         .envs(env.iter().map(|(k, v)| (*k, v.as_os_str())))
         .current_dir(crate::config::home())
@@ -707,7 +714,7 @@ pub fn list_sessions(bin: &std::path::Path, args: &[&str], env: &[(&str, std::pa
     let pid = child.id();
     let watchdog = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(20));
-        let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
+        crate::platform::kill_pid(pid);
     });
     let mut stdin = child.stdin.take().unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
@@ -763,6 +770,7 @@ pub fn list_sessions(bin: &std::path::Path, args: &[&str], env: &[(&str, std::pa
 /// Modelos disponibles en opencode (`opencode models`).
 pub fn list_models(bin: &std::path::Path) -> Vec<String> {
     std::process::Command::new(bin)
+        .no_window()
         .arg("models")
         .current_dir(crate::config::home())
         .stderr(Stdio::null())
