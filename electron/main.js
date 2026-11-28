@@ -42,13 +42,20 @@ app.setName('Orquesta');
 // Windows agrupa la barra de tareas y los avisos por este identificador (el mismo que el instalador).
 app.setAppUserModelId('com.jlpezuc.orquesta');
 
+// Traza para depurar (ORQUESTA_TRACE=1): <datos>/trace.log
+function trace(msg) {
+  if (!process.env.ORQUESTA_TRACE || !DATA) return;
+  try { fs.appendFileSync(path.join(DATA, 'trace.log'), `${new Date().toISOString()} ${msg}\n`); } catch (_) {}
+}
+
 // Cierra el núcleo cuando esta ventana lo lanzó ella misma y el usuario eligió salir del todo.
 function quitCore() {
   return new Promise((resolve) => {
     try {
       const k = new URL(URL_START).searchParams.get('k') || '';
-      const req = http.request(`${ORIGIN}/api/quit`, { method: 'POST', headers: { 'x-orquesta-ui': k, 'content-length': 0 } }, (r) => { r.resume(); r.on('end', resolve); });
-      req.on('error', resolve);
+      trace('quitCore');
+      const req = http.request(`${ORIGIN}/api/quit`, { method: 'POST', headers: { 'x-orquesta-ui': k, 'content-length': 0 } }, (r) => { trace(`quitCore -> ${r.statusCode}`); r.resume(); r.on('end', resolve); });
+      req.on('error', (e) => { trace(`quitCore error ${e.message}`); resolve(); });
       req.setTimeout(3000, () => { req.destroy(); resolve(); });
       req.end();
     } catch (_) { resolve(); }
@@ -123,6 +130,7 @@ function create() {
   // o detenerlas. Código de salida 10 = segundo plano, 0 = salir del todo.
   let closing = false;
   win.on('close', async (e) => {
+    trace('evento close');
     if (closing) return;
     e.preventDefault();
     let info = { live: 0, busy: 0, mode: 'ask' };
@@ -163,7 +171,7 @@ function create() {
     }
     closing = true;
     if (selfLaunched && code === 0 && !SERVICE) await quitCore();
-    if (process.env.ORQUESTA_DEV || process.env.ORQUESTA_TRACE) console.log(`[orquesta] ventana cerrada: código ${code}, núcleo propio ${selfLaunched}, servicio ${SERVICE}`);
+    trace(`cerrando: código ${code}, núcleo propio ${selfLaunched}, servicio ${SERVICE}`);
     app.exit(code);
   });
   win.on('closed', () => { win = null; });
@@ -265,5 +273,5 @@ if (NOTIFY) {
     win.focus();
   });
   app.whenReady().then(create);
-  app.on('window-all-closed', () => app.quit());
+  app.on('window-all-closed', () => { trace('window-all-closed'); app.quit(); });
 }

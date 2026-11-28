@@ -98,7 +98,9 @@ test('cerrar la ventana sin sesiones detiene también el núcleo', { skip }, asy
   const code = await Promise.race([winExit, sleep(30000).then(() => 'timeout')]);
   assert.notEqual(code, 'timeout', 'la ventana no se cerró');
   const log = fs.readFileSync(path.join(inst.tmp, 'window.log'), 'utf8');
-  console.log('código de salida de la ventana:', code, '\n--- window.log ---\n' + log.slice(-1500));
+  let trace = '';
+  try { trace = fs.readFileSync(path.join(inst.dirs.state, 'electron-data', 'trace.log'), 'utf8'); } catch { /* sin traza */ }
+  console.log('código de salida de la ventana:', code, '\n--- window.log ---\n' + log.slice(-1500) + '\n--- trace.log ---\n' + trace);
   await until(() => !fs.existsSync(path.join(inst.dirs.state, 'core.json')), 'el núcleo se detuvo y borró core.json', 20000);
   // y ya no responde
   await assert.rejects(request({ host: '127.0.0.1', port: core.port, path: '/api/ping', method: 'GET' }));
