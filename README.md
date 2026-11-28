@@ -1,135 +1,239 @@
-# Orquesta
+<p align="center">
+  <img src="docs/logo.png" alt="Logo de Orquesta" width="120">
+</p>
 
-Aplicación de escritorio para manejar varias cuentas de Claude Code y otros modelos (ChatGPT, DeepSeek, modelos gratis en
-la nube y locales) desde un solo lugar. El núcleo está en Rust; la ventana es Electron (el del sistema) con una interfaz web.
-Usa el CLI `claude` y, para el resto, `opencode` vía ACP.
+<h1 align="center">Orquesta</h1>
 
-## Uso
+<p align="center">
+  <b>Todas tus cuentas y modelos de IA para programar, en una sola ventana.</b><br>
+  Varias cuentas de Claude Code, OpenCode (con modelos gratis y locales) y ChatGPT · Codex, juntas en una app de escritorio para Linux.
+</p>
+
+<p align="center">
+  <img alt="Linux" src="https://img.shields.io/badge/plataforma-Linux-informational">
+  <img alt="Núcleo en Rust" src="https://img.shields.io/badge/n%C3%BAcleo-Rust-orange">
+  <img alt="Ventana con Electron" src="https://img.shields.io/badge/ventana-Electron-47848f">
+  <img alt="Todo local" src="https://img.shields.io/badge/datos-100%25%20locales-success">
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/capturas/conversacion-oscuro.png">
+    <img src="docs/capturas/conversacion-claro.png" alt="Orquesta mostrando una conversación con un agente que edita código" width="900">
+  </picture>
+</p>
+
+## Por qué Orquesta
+
+Si trabajas con agentes de IA a diario, es fácil acabar con una terminal por cada cuenta, un historial repartido en carpetas
+distintas y ninguna idea de cuánta cuota te queda. Orquesta junta todo eso:
+
+- **Ves y controlas todas tus sesiones desde un solo sitio**, de cualquier cuenta o motor, y te avisa cuando alguna te necesita.
+- **Sabes cuánta cuota te queda** en cada cuenta de Claude (ventana de 5 horas y semanal) y puedes seguir una conversación con
+  otra cuenta cuando una se agota, sin perder el hilo.
+- **Los agentes no pisan tu trabajo**: cada cambio se puede revisar, cada permiso lo decides tú y antes de cada mensaje se
+  guarda un punto de restauración.
+- **Es tuyo y es local**: no hay servidor de Orquesta ni cuenta que crear. Usa los programas oficiales (`claude`, `opencode`,
+  `codex`) que ya tienes instalados.
+
+## Lo que puedes hacer
+
+### Varias cuentas y motores a la vez
+
+- **Cuentas de Claude ilimitadas.** Cada una con su login, su carpeta de configuración o un token de larga duración
+  (`claude setup-token`, dura un año).
+- **Barras de uso por cuenta**: lo que llevas gastado de la ventana de 5 h y de la semana, cuándo se reinicia cada una y
+  cuántas sesiones tiene activas. Un gráfico de 7 días muestra cómo ha ido evolucionando.
+- **OpenCode**: sus modelos gratis, los modelos locales de Ollama (un botón detecta los que tengas instalados) y los
+  proveedores que conectes: ChatGPT/OpenAI, DeepSeek, OpenRouter, Groq, Gemini, Mistral y xAI.
+- **ChatGPT · Codex**: cuentas de Codex con su propio inicio de sesión (puedes tener varias).
+- **Cambia de cuenta a mitad de conversación** (`/account` o la barra de la sesión): la conversación sigue donde estaba, con
+  otra cuenta.
+
+<p align="center">
+  <img src="docs/capturas/uso-cuentas.png" alt="Cuentas con barras de uso y gráfico de los últimos 7 días" width="800">
+</p>
+
+### Historial de todas tus conversaciones
+
+- Las conversaciones de Claude Code de **todas** tus cuentas y carpetas, en una sola lista (también las del Code de Claude
+  Desktop), agrupadas por fecha o por proyecto y filtrables por cuenta.
+- **Búsqueda dentro del contenido** de todas las conversaciones, no solo en los títulos.
+- **Títulos automáticos**: Haiku pone un título corto a cada conversación nueva. Puedes renombrarla cuando quieras
+  (`/rename`), regenerar el título o borrarla.
+- Retoma cualquier conversación con cualquier cuenta.
+
+<p align="center">
+  <img src="docs/capturas/busqueda.png" alt="Búsqueda dentro del contenido de las conversaciones" width="800">
+</p>
+
+### Sesiones «jefe»: un agente que dirige a otros
+
+Activa 👑 **Jefe** en una sesión y podrá crear sesiones en otras cuentas y motores, darles instrucciones, esperar sus
+resultados, leerlas y borrarlas (mediante un servidor MCP propio, `orquesta mcp`). Las tareas que crea aparecen como
+subconversaciones dentro del chat del jefe, con su estado, y los permisos que pidan los apruebas tú desde la interfaz.
+Pueden trabajar cada una en su propio worktree para no chocar entre sí.
+
+<p align="center">
+  <img src="docs/capturas/jefe.png" alt="Una sesión jefe con tres tareas repartidas entre cuentas" width="800">
+</p>
+
+### Tú decides qué puede hacer el agente
+
+- **Tarjetas de permiso** con vista previa de lo que se va a ejecutar (comandos, diffs): *Permitir*, *Permitir siempre* o
+  *Rechazar* (con motivo opcional).
+- **Modos de permisos** que cambias en vivo: preguntar siempre, aceptar ediciones, automático, solo planificar, no preguntar
+  (denegar) o sin restricciones. En OpenCode, modo *build* o *plan*.
+- **Sesiones que te necesitan**, arriba en la barra lateral, con un punto naranja: piden permiso, piden `sudo`, fallaron o
+  terminaron sin que las vieras. `Ctrl+J` salta a la siguiente.
+- **Control por sesión**: modelo, esfuerzo, permisos, auto-compactado del contexto y medidor de contexto (hasta 1M de tokens
+  en los modelos que lo permiten).
+
+<p align="center">
+  <img src="docs/capturas/permisos.png" alt="Tarjeta de permiso para ejecutar un comando" width="800">
+</p>
+
+### Código: cambios, ramas y marcha atrás
+
+- **Panel de cambios (`Ctrl+G`)**: archivos modificados con +/−, diff de cada uno, commit (o «que lo haga el agente»), push y
+  creación de pull request con `gh`.
+- **Worktrees**: «Aislar en un worktree» da a la sesión su propia rama y carpeta, así varias sesiones editan el mismo
+  repositorio sin pisarse. Después fusionas en el repositorio original o descartas el worktree desde el mismo panel.
+- **Puntos de restauración automáticos**: antes de cada mensaje se guarda una foto de los archivos. Restaura con un clic (o
+  con el botón ↺ del mensaje) y, si quieres, avisa al agente de lo que pasó. Antes de restaurar se guarda el estado actual,
+  así que también se puede deshacer.
+- **Cualquier carpeta o repositorio**: explorador de carpetas, favoritos, recientes, crear carpetas y clonar repositorios.
+
+<p align="center">
+  <img src="docs/capturas/cambios-git.png" alt="Panel de cambios de git con diff y commit" width="800">
+</p>
+
+### Archivos, vista previa y terminal
+
+- **Visor de archivos** con árbol y filtro, resaltado de sintaxis, markdown renderizado e imágenes. Las rutas que aparecen en
+  el chat se abren con un clic; también puedes abrir el archivo con su app predeterminada o mostrarlo en tu explorador.
+- **Vista previa** de la página que estés desarrollando (localhost) dentro de Orquesta: detecta las URLs que salen en el chat
+  o la terminal y se recarga sola cuando el agente edita archivos.
+- **Terminales integradas** con pestañas, en la carpeta de la sesión. Siguen corriendo aunque cierres la ventana y con
+  «Enviar al chat» llevas la selección (o las últimas líneas) al agente.
+
+<p align="center">
+  <img src="docs/capturas/archivos.png" alt="Visor de archivos con resaltado de sintaxis" width="800">
+</p>
+
+### Un compositor pensado para trabajar
+
+- Pega o arrastra **imágenes**, o usa el botón de **captura de pantalla con recorte** (`Ctrl+Shift+S`).
+- `@` menciona archivos de la carpeta con búsqueda difusa (respeta `.gitignore`); `↑` recupera tu último mensaje.
+- `/` abre los comandos de Orquesta (`/model`, `/effort`, `/mode`, `/account`, `/compact`, `/clear`, `/context`, `/sudo`,
+  `/jefe`, `/rename`, `/usage`…) y los comandos y skills de Claude Code.
+- **Prompts guardados** para reutilizar, y mensajes en cola mientras el agente sigue trabajando.
+- **Servidores MCP**: se configuran una vez (comando o URL) o se importan de Claude Code, y cada sesión elige cuáles usar, en
+  cualquier motor.
+- **Tareas programadas**: cada día, días laborables, cada hora o cada N minutos, Orquesta crea una sesión con la cuenta,
+  carpeta, modelo y permisos que elijas, y te avisa al terminar.
+
+<p align="center">
+  <img src="docs/capturas/mcp.png" alt="Gestión de servidores MCP" width="640">
+</p>
+
+### Cómodo de usar todo el día
+
+- **Paleta de comandos (`Ctrl+P`)**: salta a cualquier sesión, conversación o acción escribiendo.
+- **Vista dividida (`Ctrl+D`)**: dos sesiones lado a lado, cada una con su compositor, cambios y terminal.
+- **Buscar en la conversación (`Ctrl+F`)** y botón «ir al final» que avisa si llegaron mensajes nuevos mientras leías.
+- **Segundo plano con avisos de escritorio**: al cerrar la ventana puedes dejar las sesiones trabajando; te avisan cuando piden
+  permiso o terminan, y al volver las encuentras tal cual.
+- **Tema claro y oscuro** (o el del sistema) y zoom con `Ctrl +` / `Ctrl −`.
+
+<p align="center">
+  <img src="docs/capturas/paleta.png" alt="Paleta de comandos en tema oscuro" width="800">
+</p>
+
+### `sudo` sin entregar tu contraseña
+
+Desbloqueas `sudo` una vez con el candado de la esquina. La contraseña se comprueba y **se queda solo en memoria**, nunca en
+disco, y solo las sesiones en las que lo actives pueden usarla. Si un agente la necesita y está bloqueado, Orquesta te la pide
+en ese momento. Puedes volver a bloquearlo cuando quieras.
+
+### Conecta otras apps
+
+Orquesta ofrece una **API local** (socket Unix privado, sin abrir puertos) para que otras apps tuyas usen tus sesiones. Un
+ejemplo es **Puente**, que da acceso a Orquesta desde el teléfono. Se puede desactivar en Ajustes. El contrato completo está
+en [API.md](API.md).
+
+## Atajos de teclado
+
+| Atajo | Acción |
+|---|---|
+| `Ctrl+N` | Nueva sesión |
+| `Ctrl+P` | Paleta: ir a cualquier sesión, conversación o acción |
+| `Ctrl+K` | Buscar en el historial (títulos, carpetas y contenido) |
+| `Ctrl+J` | Ir a la siguiente sesión que te necesita |
+| `Ctrl+1` … `9` | Saltar a la sesión abierta número N |
+| `Ctrl+G` / `Ctrl+E` / `Ctrl+B` | Panel de cambios / archivos / vista previa |
+| `Ctrl+T` | Terminal integrada |
+| `Ctrl+D` | Dividir la vista en dos paneles (`Alt+←` / `Alt+→` cambia de panel) |
+| `Ctrl+F` | Buscar dentro de la conversación (`Enter` / `Shift+Enter` para saltar) |
+| `Ctrl+Shift+S` | Captura de pantalla con recorte |
+| `Ctrl`+clic | Abrir una sesión en el otro panel |
+| `Enter` / `Shift+Enter` | Enviar / nueva línea |
+| `Esc` | Interrumpir al agente |
+| `@` · `/` · `↑` | Mencionar archivo · comandos y prompts · último mensaje |
+
+## Instalación
+
+### Requisitos
+
+- Linux de escritorio.
+- [Rust](https://rustup.rs) (para compilar) y **Electron del sistema** (en Arch: `sudo pacman -S electron`).
+- El CLI de **Claude Code** (`claude`), con al menos una cuenta con sesión iniciada.
+- Opcionales: [`opencode`](https://opencode.ai) (modelos gratis, otros proveedores y Ollama),
+  [`codex`](https://github.com/openai/codex) (ChatGPT), [Ollama](https://ollama.com) (modelos locales) y
+  [`gh`](https://cli.github.com) (crear pull requests desde el panel de cambios). Para las capturas con recorte hace falta
+  Spectacle, `grim` + `slurp` o `gnome-screenshot`.
+
+### Instalar
 
 ```bash
-./instalar.sh          # compila en release, copia a ~/.local/bin y crea el lanzador «Orquesta» con su ícono
-orquesta               # abre la ventana
-orquesta --server      # solo el núcleo; imprime la URL de la interfaz
-systemctl --user start|stop|status orquesta   # el núcleo como servicio (lo arranca también la ventana)
+git clone https://github.com/Jlpezuc/orquesta.git
+cd orquesta
+./instalar.sh
 ```
 
-Requiere Electron del sistema (`electron`, `electron43`…; o la ruta en `ORQUESTA_ELECTRON`).
+El script compila en modo release, copia `orquesta` a `~/.local/bin`, crea el lanzador **Orquesta** en el menú de
+aplicaciones (con su ícono) y deja el núcleo preparado como servicio de usuario. Después puedes abrirla desde el menú o con:
 
-## Qué hace
+```bash
+orquesta
+```
 
-- **Cuentas ilimitadas**: «＋ añadir». Cada una se conecta con un token de `claude setup-token` (recomendado: dura un año, no
-  pide volver a iniciar sesión), con su propia carpeta `CLAUDE_CONFIG_DIR` o con el login actual de `~/.claude`.
-  Muestra el uso de la ventana de 5 h y el semanal, cuándo se reinician y cuántas sesiones tiene activas.
-- **Otros modelos (OpenCode)**: si `opencode` está instalado aparece la cuenta «OpenCode». Incluye sus modelos gratis
-  (`opencode/…-free`), los locales de Ollama (botón «Detectar modelos de Ollama») y los proveedores que conectes con 🔌
-  (ChatGPT/OpenAI, DeepSeek, OpenRouter, Groq, Gemini, Mistral, xAI: abre `opencode auth login <proveedor>` en una terminal).
-  Se controla con el Agent Client Protocol (`opencode acp`): streaming, herramientas, permisos, cambio de modelo y modo
-  (build/plan) en vivo, historial de sus conversaciones. El jefe también puede encargar trabajo a OpenCode.
-- **ChatGPT · Codex**: «＋ añadir» → «ChatGPT · Codex» crea una cuenta de Codex con su propio `CODEX_HOME` (se pueden
-  tener varias) e inicia sesión con ChatGPT en una terminal. Requiere `codex` y el adaptador ACP `codex-acp`
-  (`npm install -g --prefix ~/.local @openai/codex @zed-industries/codex-acp`; la tarjeta ofrece instalarlo).
-- **Filtro por cuenta** sobre abiertas e historial; las sesiones abiertas se cierran con ✕ (la conversación se conserva).
-- **Tareas del jefe**: las sesiones que crea un jefe no aparecen en el historial ni en «Abiertas»; se ven en el panel
-  desplegable «👥 N tareas creadas por esta sesión» dentro del chat del jefe.
-- **Eliminar tareas**: papelera en cada fila del panel de tareas, «Eliminar varias…» en su cabecera o ⋯ → «Eliminar
-  conversación…» dentro de la tarea. El jefe puede hacerlo con `delete_sessions` (solo las que creó y que no estén
-  trabajando). Si el archivo de una tarea se borra por fuera de Orquesta, deja de listarse.
-- **Eliminar conversaciones**: menú ⋯ (o clic derecho) en el historial. Las de Claude van a la papelera; las de
-  OpenCode/Codex se borran con su propio comando (definitivo). Opcionalmente también sus tareas.
-- **Historial unificado**: todas las conversaciones del CLI (y las del Code de Claude Desktop) de todas las carpetas
-  de configuración, con búsqueda. Cualquier conversación se puede retomar con **cualquier cuenta**: cambia la cuenta en la
-  barra de la sesión y sigue donde estaba.
-- **Cualquier carpeta o repositorio**: explorador de carpetas, favoritos, recientes, crear carpeta y clonar repositorios.
-- **Controles por sesión**: modelo (en vivo), esfuerzo, modo de permisos (en vivo), auto-compactado/contexto, sudo, jefe.
-  Medidor de contexto usado. Aprobación de permisos con vista previa (comandos, diffs).
-- **Comandos** (`/` en el chat): `/model`, `/effort`, `/mode`, `/account`, `/autocompact`, `/compact`, `/clear`, `/context`,
-  `/sudo`, `/jefe`, `/rename`, `/usage` y todos los comandos/skills del CLI.
-- **Jefe**: una sesión con 👑 Jefe recibe un servidor MCP (`orquesta mcp`) con `list_accounts`, `start_session`,
-  `send_message`, `wait_session`, `read_session`, `list_sessions`, `interrupt_session`, `stop_session`. Así puede crear
-  sesiones en otras cuentas, darles instrucciones y recoger resultados. Las sesiones hijas aparecen bajo el jefe.
-  Los permisos que pidan las hijas los apruebas tú en la interfaz.
-- **Requieren tu atención**: arriba en la barra lateral, las sesiones que piden permiso, sudo, fallaron o terminaron sin
-  que las vieras (punto naranja). Ctrl+J salta a la siguiente; el título de la ventana muestra cuántas hay.
-- **Segundo plano**: al cerrar la ventana con sesiones abiertas puedes dejarlas trabajando (el núcleo sigue vivo y avisa
-  en el escritorio con «Abrir»). Al abrir Orquesta otra vez se conecta al núcleo y las encuentras tal cual. «Salir de
-  Orquesta» (Ajustes o Ctrl+P) detiene todo.
-- **Worktrees**: «Aislar en un worktree» al crear una sesión en un repo git le da rama y carpeta propias
-  (`~/.local/state/orquesta/worktrees/`), así varias sesiones editan el mismo repo sin pisarse. El jefe puede pedirlo con
-  `worktree: true`.
-- **Panel de cambios (Ctrl+G)**: archivos cambiados con +/−, diff por archivo, commit (o «que lo haga el agente»), push,
-  crear PR con `gh` y, en worktrees, fusionar en el repo original o eliminar el worktree. La rama y los cambios se ven en
-  la cabecera.
-- **Compositor**: `@` menciona archivos de la carpeta (búsqueda difusa, respeta .gitignore), imágenes pegadas, arrastradas
-  o con el clip (se reducen a 1568 px); el botón de recorte o Ctrl+Shift+S captura una zona de la pantalla (Spectacle) y la adjunta, ↑ con el campo vacío recupera el último mensaje.
-- **Buscar en la conversación (Ctrl+F)**: resalta las coincidencias (sin distinguir mayúsculas ni tildes), Enter/Shift+Enter
-  para saltar entre ellas. Botón ↓ para ir al final, que avisa «Nuevos mensajes» si llegó algo mientras leías más arriba.
-- **Paleta (Ctrl+P)**: saltar a cualquier sesión, conversación o acción. Ctrl+1…9 salta a las sesiones abiertas.
-- **Vista dividida (Ctrl+D)**: dos sesiones lado a lado, cada una con su compositor, panel de cambios y terminal.
-  Ctrl+clic en la barra lateral (o «Abrir en el otro panel») abre una sesión en el otro lado; Alt+←/→ cambia de panel.
-- **Terminal integrada (Ctrl+T)**: shells reales (PTY) en la carpeta de la sesión, con pestañas. Viven en el núcleo:
-  siguen corriendo aunque cierres la ventana y al volver muestran lo último. «Enviar al chat» lleva la selección (o las
-  últimas líneas) al mensaje para el agente. Ctrl+Shift+C/V copian y pegan. Usa xterm.js (MIT, en `web/vendor/`).
-- **Panel lateral (Ctrl+E / Ctrl+G / Ctrl+B)**: pestañas Archivos, Cambios, Restaurar y Vista previa.
-  - **Archivos**: árbol de la carpeta con filtro difuso y visor con resaltado de sintaxis (highlight.js, BSD-3, en
-    `web/vendor/`), markdown renderizado o en crudo, imágenes. Las rutas que aparecen en el chat se abren con un clic.
-    Botones para abrir el archivo con su app predeterminada (según el tipo: PDF → Okular, etc.; los ejecutables no) y
-    para mostrarlo seleccionado en el explorador de archivos.
-  - **Restaurar**: antes de cada mensaje se guarda una foto de los archivos (repos git; commits sueltos en
-    `refs/orquesta/ckpt/*`, sin tocar tu rama ni tu índice). Restaurar deja la carpeta como estaba, guarda antes el estado
-    actual para deshacer y opcionalmente avisa al agente. También desde el botón ↺ de cada mensaje tuyo.
-  - **Vista previa**: la app que estés desarrollando (localhost) dentro de Orquesta; detecta las URLs que salen en el chat
-    o la terminal y se recarga sola cuando el agente edita archivos.
-- **Servidores MCP** (Ajustes o Ctrl+P): se configuran una vez (comando o URL http, variables) o se importan de
-  `~/.claude.json`, y se dan a sesiones de cualquier motor (Claude, OpenCode, Codex). Cada sesión elige cuáles usar con el
-  chip «MCP» de la barra. La configuración se pasa en un archivo privado, no en la línea de comandos.
-- **Tema** claro, oscuro o según el sistema: en Ajustes → Apariencia o en la paleta («Tema: …»). Los colores salen de las
-  variables de `web/app.css`, cada una con sus dos valores: `light-dark(claro, oscuro)`.
-- **Búsqueda en el contenido**: el buscador de la barra lateral también busca dentro de los mensajes («En el contenido»).
-- **Títulos automáticos**: al enviar el primer mensaje de una conversación nueva sin nombre, Haiku le pone un título corto
-  (sin herramientas, sin guardar nada; si la cuenta falla prueba otra). «Renombrar» (clic en el título, `/rename`, menú ⋯ o
-  menú del historial) siempre tiene prioridad; con el nombre vacío vuelve el automático. «Generar título» lo rehace.
-  Se guardan en `~/.local/state/orquesta/titles.json`.
-- **Prompts guardados**: botón de marcador del compositor o `/nombre`.
-- **Tareas programadas** (🕒 arriba): cada día, días laborables, cada hora o cada N minutos; crean una sesión «⏰ nombre»
-  con la cuenta, carpeta, modelo y permisos elegidos (opcionalmente en un worktree). Requieren que Orquesta esté abierta o
-  en segundo plano; avisan al terminar.
-- **Historial de uso**: gráfico de 7 días de la ventana de 5 h y la semanal por cuenta (icono en la tarjeta).
-- **⋯ de la sesión**: abrir terminal o editor en la carpeta, abrir la carpeta, detener el proceso.
-- **sudo**: 🔒 arriba a la izquierda. La contraseña se comprueba con `sudo -v` y queda **solo en memoria**. Las sesiones con
-  «sudo» activado reciben `SUDO_ASKPASS` (un helper que se la pide a Orquesta con un token propio de la sesión) y un
-  `sudo` envoltorio que añade `-A`. Si una sesión pide sudo y está bloqueado, Orquesta te pide la contraseña en ese momento.
+### Primeros pasos
 
-## Archivos
+1. **Abre Orquesta.** La primera vez crea una cuenta «Principal» que usa el inicio de sesión que ya tengas en `~/.claude`.
+2. **Añade más cuentas** con «＋ Añadir»: con un token de `claude setup-token` (recomendado, no pide volver a iniciar
+   sesión), con una carpeta de configuración propia, o con el login actual. Si tienes `opencode` instalado, aparece sola la
+   cuenta «OpenCode»; para ChatGPT elige «ChatGPT · Codex».
+3. **Crea una sesión** con `Ctrl+N`: elige la cuenta, la carpeta o el repositorio y, si quieres, escribe ya la primera
+   instrucción.
+4. **Mira la barra «Cuentas»** (abajo a la izquierda) y pulsa «Uso» para ver cuánta cuota te queda en cada una.
+5. Prueba `Ctrl+P` para moverte rápido y `Ctrl+G` para revisar lo que cambió el agente.
 
-- `~/.config/orquesta/config.json` — cuentas, valores por defecto, favoritos.
-- `~/.config/orquesta/tokens/<cuenta>` — tokens (0600).
-- `~/.local/state/orquesta/` — metadatos de sesiones, último uso e historial de uso, puntos de restauración, helpers de sudo.
+## Privacidad y seguridad
 
-## Arquitectura
+- **Todo es local.** Orquesta no se conecta a ningún servidor propio ni envía telemetría: las conversaciones quedan en tu disco (las de
+  Claude, en `~/.claude/projects` como siempre) y lo único que sale de tu equipo es lo que ya enviarían `claude`, `opencode`
+  o `codex`.
+- **Tokens y configuración** en `~/.config/orquesta` con permisos `0600` (solo tu usuario).
+- La interfaz se sirve solo en `127.0.0.1`, con cookie de sesión y comprobación de cabeceras; la **API para otras apps** va
+  por un **socket Unix privado** con token (no abre puertos) y puedes desactivarla en Ajustes.
+- La contraseña de `sudo`, si la usas, **solo vive en memoria**.
+- Los servidores MCP con claves se pasan a los agentes en un archivo privado, no en la línea de comandos.
 
-- `app.rs` núcleo: procesos `claude -p --input-format stream-json --output-format stream-json` por sesión, protocolo de
-  control (permisos, `set_model`, `set_permission_mode`, `interrupt`), uso por cuenta, sudo.
-- `acp.rs` motor OpenCode (JSON-RPC por stdio), traduce `session/update` al formato de eventos de Claude.
-- `history.rs` lectura de `~/.claude/projects`.
-- `web.rs` servidor interno en 127.0.0.1 (el mismo puerto de la última vez si está libre): interfaz, helper de sudo y MCP del jefe. Comprueba la
-  cabecera `Host`; el MCP exige un secreto por ejecución y la interfaz una cookie que la ventana obtiene con un token de un
-  solo uso en la URL inicial (el WebSocket además comprueba `Origin`).
-- `ui.rs` API de la interfaz: archivos de `web/` (incrustados en el binario), `/ui/rpc/<método>` (JSON) y `/ui/ws` (eventos).
-- `web/` interfaz (HTML/CSS/JS sin dependencias): `app.js` vista y lógica, `md.js` markdown seguro (sin HTML crudo).
-- `electron/` proceso de la ventana (`main.js`) y puente mínimo (`preload.js`: diálogo de carpetas, portapapeles,
-  notificaciones, zoom). Se copian a `~/.local/state/orquesta/electron/` al arrancar.
-- `api.rs` API local para otras apps (Puente): HTTP por socket Unix con token. Contrato en `API.md`.
-- El núcleo corre como servicio de usuario (`orquesta.service`, arranca al encender): cerrar la ventana no lo detiene, solo
-  «Salir de Orquesta». Las conversaciones quedan en disco.
+## Más información
 
-Pruebas aisladas: `ORQUESTA_CONFIG_DIR` y `ORQUESTA_STATE_DIR` cambian las carpetas de configuración y estado (otra
-instancia independiente, sin tocar la tuya); con `DISPLAY` de un Xvfb la ventana no aparece en el escritorio.
+- [API.md](API.md): la API local para otras apps.
+- [docs/DESARROLLO.md](docs/DESARROLLO.md): arquitectura, archivos que usa, variables de desarrollo, pruebas aisladas y
+  límites conocidos.
 
-Desarrollo: `ORQUESTA_WEB=$PWD/web` sirve la interfaz desde el disco (Ctrl+R recarga sin compilar), `ORQUESTA_DEV=1`
-habilita las herramientas de desarrollo (Ctrl+Shift+I) y `ORQUESTA_ELECTRON_ARGS` pasa opciones extra a Electron
-(p. ej. `--remote-debugging-port=9333` para pruebas automáticas).
-
-## Límites
-
-No ve los chats normales de claude.ai (solo las sesiones de Claude Code), ni Projects, artifacts, conectores de claude.ai o
-funciones propias de la app de escritorio.
+Orquesta solo ve las sesiones de Claude Code: no los chats normales de claude.ai, ni sus Projects, artifacts o conectores.
