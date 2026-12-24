@@ -47,7 +47,8 @@ Para que otras apps del usuario (Puente…) manejen las conversaciones de Orques
 ## Conversaciones
 
 `GET /v1/conversations?q=&cwd=&account=&open=1&limit=100` → `{conversations:[fila], total}`, la más reciente primero. Fila:
-`{id,title,cwd,account,mtime,children,open,status,pending,parent,branch,model,effort,permission_mode,boss,sudo,lastError?,sudoWaiting?}`.
+`{id,title,cwd,account,mtime,children,open,status,pending,parent,branch,fork,model,effort,permission_mode,boss,sudo,lastError?,sudoWaiting?}`.
+`branch` es la rama git de su worktree; `fork` (o null) dice de qué conversación es rama: ver «Ramas y marcadores».
 
 `POST /v1/conversations` → crea; `{id,status,cursor}`. Cuerpo: `cwd` (obligatorio en la práctica), `account`, `model`, `effort`,
 `permission_mode`, `name`, `boss` (jefe: puede crear y dirigir otras sesiones), `worktree` (rama propia), `sudo`, `mcp:[nombres]`
@@ -74,7 +75,8 @@ Para `ExitPlanMode`, `allow:true` aprueba el plan; `allow:false` + `message` pid
 `POST /v1/conversations/{id}/open | interrupt | stop | close | rename {name} | retitle`. `interrupt` corta el turno; `stop` mata el
 proceso; `close` la quita de las abiertas (la conversación se conserva). `rename` con nombre vacío vuelve al automático.
 
-`DELETE /v1/conversations/{id}?children=1` — borra (a la papelera) también sus subconversaciones; `children=0` las conserva.
+`DELETE /v1/conversations/{id}?children=1&branches=0` — borra (a la papelera) también sus subconversaciones; `children=0` las
+conserva. Sus ramas se conservan (pasan a colgar del origen de la borrada) salvo `branches=1`, que las borra también.
 
 `GET /v1/conversations/{id}/children` → `{children:[fila]}` (tareas creadas por un jefe).
 
@@ -86,6 +88,35 @@ proceso; `close` la quita de las abiertas (la conversación se conserva). `renam
 `slashCommands`, `messageBreakdown`. `summary` (por defecto) tarda milisegundos y estima con el último uso; `full` cuenta cada
 categoría con la API (≈0,5 s, sin gastar cuota de mensajes). Funciona también mientras trabaja. Si la conversación estaba cerrada,
 Orquesta lanza el proceso para medir y la vuelve a cerrar (≈0,5 s más). Los `color` son nombres del tema del CLI, no CSS.
+
+## Ramas y marcadores (solo Claude; en OpenCode/Codex → 409)
+
+Una **rama** es una conversación nueva con el historial exactamente igual que otra hasta un mensaje (copia del `.jsonl` hasta
+ese punto, con id nuevo): lo que vino después no existe en ella y la original no cambia. Un **marcador** guarda un mensaje con
+nombre para volver a él. Los `uuid` son los de los eventos (`ev.uuid`), los mismos en vivo y en el historial; los mensajes
+heredados conservan su uuid en la rama.
+
+`POST /v1/conversations/{id}/branches` `{uuid, mode?, files?, name?}` → `{id, name, prefill, images, note, conversation: fila}`.
+- `mode`: `continue` (por defecto: conserva el turno entero del mensaje `uuid`, con su respuesta, hasta antes del siguiente
+  mensaje del usuario) o `edit` (corta justo antes del mensaje del usuario `uuid`; `prefill` e `images` traen ese mensaje para
+  reenviarlo cambiado con `…/messages`; si es el primero, la rama empieza vacía).
+- `files`: `keep` (por defecto, misma carpeta), `restore` (devuelve la carpeta al estado de ese punto con los puntos de
+  restauración; la original comparte carpeta, así que no puede estar trabajando: 409) o `worktree` (carpeta aislada con los archivos
+  de ese punto). Sin foto de archivos de ese momento o fuera de un repo git → 400.
+- La rama hereda cuenta, modelo y ajustes de la original; queda cerrada (envíale un mensaje para empezar). Nombre por defecto:
+  «<título de la original> · rama N». 409 si ese turno sigue en curso. La original con sudo y el sudo para otras apps apagado → 403.
+- `POST /v1/rpc/branch_preview` `{id, uuid, mode}` → `{label, at, empty, busy, openTurn, files:"checkpoint|current|missing|norepo", cwd, worktree, title, name}`
+  sin crear nada (para un diálogo de confirmación).
+
+`GET /v1/conversations/{id}/branches` → `{root, nodes:[{id, depth, title, fork, created, mtime, exists, status, open, account,
+cwd, worktree, gitBranch, marks:[marcador], current}], marks}`: el árbol completo al que pertenece `id` (la original primero y
+cada rama debajo de su origen, en orden de creación). `fork`: `{from, from_title, at, anchor, mode, label, n, files, cwd}`
+(`from` vacío si su origen se borró). `marks`: los marcadores visibles en `id` como `[{mark, owner, inherited}]` (incluye los
+del origen; muéstralos solo si su `uuid` está entre los eventos de la conversación).
+
+`GET /v1/conversations/{id}/marks` → `{marks:[{mark, owner, inherited}]}` · `POST …/marks` `{uuid?, name?}` → `{mark}` (sin `uuid`,
+en el último mensaje guardado) · `PATCH …/marks/{markId}` `{name}` · `DELETE …/marks/{markId}`.
+Marcador: `{id, uuid, name, label, t}`. Cuando cambian las ramas o los marcadores llega el evento `branches` `{sid}`.
 
 ## Eventos (SSE)
 
@@ -104,6 +135,7 @@ tiempo): vuelve a pedir la instantánea y sigue desde su cursor. Hay un comentar
 | `closed` | `{sid}` |
 | `history` | cambió la lista: vuelve a pedirla |
 | `accounts`, `usage`, `schedules`, `sudo`, `sudo_needed` | vuelve a pedir `/v1/state` |
+| `branches` | `{sid}` cambiaron las ramas o los marcadores de esa conversación |
 
 **Receta para abrir una conversación sin perder ni duplicar nada**: 1) `GET /v1/conversations/{id}`; 2) pinta `events` y `partial`;
 3) conéctate a `…/events?after=<cursor>`; 4) ignora los `ev` cuyo `uuid` ya tengas. Los `stream_event` no llevan ese uuid: son
@@ -121,6 +153,7 @@ deltas que se sustituyen al llegar el `assistant` completo.
 | `git_status` | `{cwd}` · `git_diff` `{cwd,path?}` · `git_commit` `{cwd,message}` · `git_push` `{cwd}` · `git_pr` `{cwd,title,body}` |
 | `worktree_merge`, `worktree_remove` | `{sid}` (abierta) |
 | `ckpt_list` | `{sid}` puntos de restauración · `ckpt_restore` `{sid,commit}` (abierta y sin trabajar) |
+| `branch_preview` | `{id,uuid,mode}` (ver «Ramas y marcadores») |
 | `prompts_save` | `{prompts:[{name,text}]}` reemplaza la lista |
 | `schedule_save` | `{schedule:{id?,name,enabled,account,cwd,prompt,model,effort,permission_mode,worktree,when:"daily\|weekdays\|hourly\|interval",time:"HH:MM",every:<min>}}` |
 | `schedule_delete`, `schedule_run` | `{id}` |
@@ -128,6 +161,20 @@ deltas que se sustituyen al llegar el `assistant` completo.
 No se exponen a propósito: cuentas y tokens, servidores MCP (definen comandos), terminales, abrir ventanas en el PC ni apagar Orquesta.
 
 Orquesta **no** restringe carpetas: quien la usa a distancia debe aplicar sus propias reglas a `cwd`, `path`, `add_dirs` y `parent`.
+
+### Mensajes y diagnóstico
+
+| Método | Cuerpo | Resultado |
+|---|---|---|
+| `inbox_state` | `{}` | Estado de `correo` y `whatsapp`, `settings` e `items` de la bandeja (`status`: `pending`, `sending`, `sent`, `discarded`, `error`, `unsure`) |
+| `inbox_start` | `{prompt}` | Id de una conversación de Mensajes nueva |
+| `inbox_send` | `{items: [{id, text?}]}` | Aprueba y envía (con `text`, editado). El resultado llega por el evento `outbox` |
+| `inbox_discard` | `{id}` | Descarta |
+| `diag` | `{deep?}` | Revisa todo: `{at, checks: [{id, group, name, status, detail, fix}]}`. Puede tardar más de un minuto con `deep` |
+| `diag_last` | `{}` | Último resultado, sin revisar |
+
+Eventos globales: `outbox` (`{pending, added?}`) y `diag` (`{state: start|one|done, …}`). Avisos (`notice`) nuevos: `kind: "outbox"`
+(hay un mensaje por aprobar) y `kind: "diag"` (algo dejó de funcionar; `sid` vacío).
 
 ## Sudo
 

@@ -87,6 +87,11 @@ async fn mcp_inner(app: &Arc<App>, tool: &str, b: &Value) -> anyhow::Result<Stri
     let caller_id = b["caller"].as_str().unwrap_or("");
     let a = &b["args"];
     let caller = app.live(caller_id);
+    // las de Mensajes solo tienen sus herramientas (y nadie más las tiene)
+    if caller.as_ref().is_some_and(|l| l.st.lock().unwrap().opts.inbox) {
+        let (app, sid, tool, a) = (app.clone(), caller_id.to_string(), tool.to_string(), a.clone());
+        return tokio::task::spawn_blocking(move || crate::inbox::tool(&app, &sid, &tool, &a)).await?;
+    }
     let sid = || -> anyhow::Result<Arc<crate::app::Live>> {
         let id = a["session_id"].as_str().unwrap_or("");
         app.live(id).ok_or_else(|| anyhow::anyhow!("no hay una sesión abierta con id {id}"))
@@ -139,6 +144,7 @@ async fn mcp_inner(app: &Arc<App>, tool: &str, b: &Value) -> anyhow::Result<Stri
             }
             body["sudo"] = json!(copts.sudo && a["sudo"].as_bool().unwrap_or(false));
             body["boss"] = json!(false);
+            body["inbox"] = json!(false);
             body["parent"] = json!(caller_id);
             let opts = app.opts_from(&body);
             let l = app.create_session(opts)?;
@@ -231,6 +237,36 @@ async fn mcp_inner(app: &Arc<App>, tool: &str, b: &Value) -> anyhow::Result<Stri
             let l = sid()?;
             app.stop(&l);
             Ok("Detenida (la conversación se conserva).".into())
+        }
+        "branch_session" => {
+            let id = app.own_id(a["session_id"].as_str().unwrap_or(""));
+            if !app.descends_from(&id, caller_id) {
+                anyhow::bail!("solo puedes ramificar sesiones que creaste tú (ver list_sessions)");
+            }
+            let (app2, boss, a2) = (app.clone(), caller_id.to_string(), a.clone());
+            let (nid, note) = tokio::task::spawn_blocking(move || -> anyhow::Result<(String, String)> {
+                let app = app2;
+                let uuid = app.prompt_uuid(&id, a2["turn"].as_i64().unwrap_or(-1))?;
+                let mode = if a2["mode"] == "edit" { "edit" } else { "continue" };
+                let files = if a2["worktree"] == true { "worktree" } else { "keep" };
+                let r = app.fork(&id, &uuid, mode, files, a2["name"].as_str())?;
+                let nid = r["id"].as_str().unwrap_or("").to_string();
+                // creada por el jefe: es también una tarea suya (la ve en su panel y la puede dirigir)
+                if let Some(o) = app.meta.lock().unwrap().get_mut(&nid) {
+                    o.parent = Some(boss);
+                }
+                app.save_meta();
+                let l = app.open_session(&nid)?;
+                if let Some(p) = a2["prompt"].as_str().filter(|p| !p.trim().is_empty()) {
+                    app.send_message(&l, p)?;
+                }
+                Ok((nid, r["note"].as_str().unwrap_or("").to_string()))
+            })
+            .await??;
+            Ok(format!(
+                "Rama creada: session_id={nid}. Tiene el historial exactamente igual hasta ese punto; la original no cambia. {note}{}",
+                if a["prompt"].as_str().is_some_and(|p| !p.trim().is_empty()) { " Ya le envié la instrucción: usa wait_session." } else { " Mándale la siguiente instrucción con send_message." }
+            ))
         }
         "delete_sessions" => {
             let ids: Vec<String> = match &a["session_ids"] {

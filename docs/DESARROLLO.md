@@ -20,8 +20,9 @@ el equipo. Requiere Electron del sistema (`electron`, `electron43`…; o la ruta
 - `~/.config/orquesta/config.json` — cuentas, valores por defecto, favoritos, servidores MCP, prompts y tareas programadas.
 - `~/.config/orquesta/tokens/<cuenta>` — tokens (0600).
 - `~/.config/orquesta/api-token` — token de la API local (0600).
-- `~/.local/state/orquesta/` — metadatos de sesiones, último uso e historial de uso, puntos de restauración, helpers de
-  sudo, títulos automáticos (`titles.json`) y worktrees (`worktrees/`).
+- `~/.local/state/orquesta/` — metadatos de sesiones (`sessions.json`, incluido el origen de cada rama en `fork`), último
+  uso e historial de uso, puntos de restauración, marcadores (`marks.json`), helpers de sudo, títulos automáticos
+  (`titles.json`) y worktrees (`worktrees/`).
 
 ## Arquitectura
 
@@ -29,6 +30,7 @@ el equipo. Requiere Electron del sistema (`electron`, `electron43`…; o la ruta
   control (permisos, `set_model`, `set_permission_mode`, `interrupt`), uso por cuenta, sudo.
 - `acp.rs` motor OpenCode (JSON-RPC por stdio), traduce `session/update` al formato de eventos de Claude.
 - `history.rs` lectura de `~/.claude/projects`.
+- `branch.rs` ramas y marcadores de conversación (ver abajo).
 - `web.rs` servidor interno en 127.0.0.1 (el mismo puerto de la última vez si está libre): interfaz, helper de sudo y MCP
   del jefe. Comprueba la cabecera `Host`; el MCP exige un secreto por ejecución y la interfaz una cookie que la ventana
   obtiene con un token de un solo uso en la URL inicial (el WebSocket además comprueba `Origin`).
@@ -64,8 +66,9 @@ se gaste cuota, Electron dentro de un Xvfb y las imágenes tomadas por el protoc
   modelo y modo (build/plan) en vivo e historial de sus conversaciones. Los proveedores se conectan con `opencode auth
   login <proveedor>` en una terminal (ChatGPT/OpenAI, DeepSeek, OpenRouter, Groq, Gemini, Mistral, xAI).
 - **Jefe**: la sesión recibe un servidor MCP (`orquesta mcp`) con `list_accounts`, `start_session`, `send_message`,
-  `wait_session`, `read_session`, `list_sessions`, `interrupt_session`, `stop_session` y `delete_sessions` (solo las que
-  creó y que no estén trabajando). `start_session` acepta `worktree: true`. Las sesiones hijas no aparecen en el historial
+  `wait_session`, `read_session`, `list_sessions`, `interrupt_session`, `stop_session`, `branch_session` (rama de una tarea
+  suya desde un turno: `turn` 1 = el primero, -1 = el último; `mode` continue/edit; `prompt` y `worktree` opcionales; la rama
+  queda también como tarea suya) y `delete_sessions` (solo las que creó y que no estén trabajando). `start_session` acepta `worktree: true`. Las sesiones hijas no aparecen en el historial
   ni en «Abiertas», solo en el panel de tareas del jefe, y los permisos que pidan los aprueba el usuario en la interfaz.
 - **Eliminar conversaciones**: las de Claude van a la papelera; las de OpenCode/Codex se borran con su propio comando
   (definitivo). Si el archivo de una tarea se borra por fuera de Orquesta, deja de listarse.
@@ -73,6 +76,34 @@ se gaste cuota, Electron dentro de un Xvfb y las imágenes tomadas por el protoc
   de cambios se puede fusionar en el repositorio original o eliminar el worktree.
 - **Puntos de restauración**: antes de cada mensaje se guarda una foto de los archivos (solo repos git; commits sueltos en
   `refs/orquesta/ckpt/*`, sin tocar la rama ni el índice). Restaurar guarda antes el estado actual para poder deshacer.
+- **Ramas de conversación** (`branch.rs`). Una rama es una conversación nueva (id nuevo) cuyo `.jsonl` es la **copia exacta
+  del de la original tal como estaba en el punto elegido**: las mismas líneas y en el mismo orden hasta la última entrada de
+  ese punto, con `sessionId` cambiado (solo ese campo, por reemplazo de texto: el resto de bytes no se toca) y sin metadatos
+  de presentación (`custom-title`, `ai-title`, `agent-name`, `summary`, `last-prompt`, `bridge-session`, `pr-link`,
+  `relocated`, `file-history-*`). Se escribe en la carpeta de proyectos de la cuenta de la conversación y la rama se reanuda
+  con `--resume` como cualquier otra: el CLI reconstruye el contexto con su propio código, igual que lo habría hecho en ese
+  momento (compactaciones anteriores y segmentos preservados incluidos). Los uuid de los mensajes heredados no cambian.
+  - Punto de corte: «continuar desde aquí» conserva el turno entero del mensaje elegido (hasta justo antes del siguiente
+    mensaje de una persona o de un `/compact`), así nunca queda una herramienta a medias; «editar y reenviar» corta justo
+    antes del mensaje elegido (si es el primero, la rama empieza vacía). No se ramifica desde un turno que sigue en curso.
+  - Por qué no `--resume <id> --fork-session --resume-session-at <uuid>` (CLI 2.1.332): funciona y es fiel si el punto es
+    posterior a la última compactación, pero el CLI solo carga lo que hay después de ella: un punto anterior falla («No
+    message found») o llega con el resumen de la compactación en vez del historial completo. Además el archivo de la rama
+    solo se escribe al primer mensaje. La copia truncada es fiel en todos los casos (probado: datos dichos antes y después
+    del punto, imágenes, herramientas, compactación antes y después).
+  - Lo que sí es distinto, como en cualquier reanudación: el system prompt y el entorno (fecha, git status, CLAUDE.md,
+    herramientas, MCP) se generan al reanudar, y el CLI puede añadir sus avisos de archivos modificados desde entonces. Si
+    la rama trabaja en otra carpeta (worktree), Orquesta añade al system prompt que las rutas de la original corresponden
+    ahora a la del worktree (el historial no se toca). En la práctica la caché de prompt suele reutilizarse (el prefijo es
+    idéntico), pero no está garantizado: el primer turno de una rama puede costar más y tardar un poco más.
+  - Archivos: con «devolver la carpeta» se restaura la foto guardada antes del siguiente mensaje del usuario (los puntos de
+    restauración guardan ahora el uuid del mensaje; los anteriores se buscan por texto y hora, también en las conversaciones
+    de origen). Con «worktree» se crea uno nuevo y se le aplica esa foto (o el estado actual si el punto es el último turno).
+  - Persistencia: el origen va en `fork` de `sessions.json` (`from`, `at`, `anchor`, `mode`, `label`, `n`, `files`, `cwd`);
+    los marcadores en `marks.json` (por conversación; en una rama se muestran también los del origen si su mensaje está en
+    la copia). Borrar una rama no toca la original; al borrar una conversación sus ramas se borran o pasan a colgar del
+    origen de la borrada. Un worktree compartido por una rama no se puede eliminar desde la otra.
+  - OpenCode/Codex: desactivado (sus motores no permiten reanudar desde un punto exacto).
 - **Imágenes** pegadas, arrastradas o adjuntas se reducen a 1568 px de lado. La captura de pantalla usa Spectacle o, si no
   está, `grim` + `slurp` o `gnome-screenshot`.
 - **Terminales** (PTY): viven en el núcleo, así que siguen corriendo al cerrar la ventana. Usan xterm.js (MIT, en
@@ -87,6 +118,32 @@ se gaste cuota, Electron dentro de un Xvfb y las imágenes tomadas por el protoc
 - **Tema**: los colores salen de las variables de `web/app.css`, cada una con sus dos valores: `light-dark(claro, oscuro)`.
 - **Tareas programadas** (cada día, días laborables, cada hora o cada N minutos) necesitan que Orquesta esté abierta o en
   segundo plano.
+
+## Mensajes (`src/inbox.rs`, `src/bridge.rs`, `bridges/`)
+
+- **Puentes**: cada programa expone un socket Unix privado junto a `api.sock` (`correo.sock`, `zapzap.sock`) con una línea JSON por
+  petición, `{id, op, args}` → `{id, ok | error}`. Las operaciones son fijas; no hay ninguna que ejecute código arbitrario.
+- **Correo**: extensión de Thunderbird (`bridges/thunderbird`, MV2) que abre por mensajería nativa el propio binario
+  (`orquesta <…/orquesta_correo.json> <id>`), y este sirve el socket. La instalan `/etc/thunderbird/policies/policies.json` y
+  `/usr/lib/mozilla/native-messaging-hosts/orquesta_correo.json` (`orquesta instalar-correo`, como root; `--quitar` lo deshace).
+  El manifiesto no va en `~/.mozilla` porque crear esa carpeta puede cambiar dónde busca Firefox sus perfiles.
+  **Al cambiar la extensión hay que subir `version`** en su `manifest.json`: el nombre del .xpi la lleva y así Thunderbird la actualiza.
+- Las respuestas usan `compose.beginReply` (y no `messages.sendMessage`) porque es lo único que conserva el hilo (`In-Reply-To`).
+  Si el envío falla, Thunderbird abre un diálogo: sin ventana nadie lo cierra, así que a los 60 s se cierra la instancia oculta.
+- Las listas buscan por ventanas de tiempo, de lo reciente hacia atrás: un buzón real puede tener decenas de miles de mensajes.
+- **WhatsApp**: `orquesta_zapzap.py` ejecuta ZapZap tal cual y añade el socket al entrar en el bucle de Qt; `wa.js` usa los módulos
+  internos de WhatsApp Web (`window.require`). No son públicos: `status` devuelve en `missing` los que falten.
+- Si el programa está cerrado se abre sin ventana, y se cierra tras 10 min sin uso. Los lanzadores del menú se reemplazan en
+  `~/.local/share/applications` para que ZapZap abra con el puente y Thunderbird releve a la instancia oculta.
+- **Bandeja** (`bandeja.json`): el envío lo hace el núcleo tras la aprobación, nunca el modelo. `unsure` = quizá salió.
+- **Sesión `inbox`**: `harden()` y `cli_args()` quitan herramientas, MCP, sudo y jefe en cada arranque.
+- `ORQUESTA_SYSROOT=<carpeta>` antepone una raíz a las rutas del sistema (pruebas).
+
+## Diagnóstico (`src/diag.rs`)
+
+Cada comprobación devuelve `ok`, `warn`, `fail` u `off`, con `detail`, `fix` y `act` (botón de la interfaz). La rápida no gasta uso ni
+abre programas; la completa manda un mensaje mínimo por cuenta y lee de verdad correo y WhatsApp. El resultado queda en
+`diagnostico.json`; lo que pasa de `ok` a `fail` se anuncia. Al añadir una función que dependa de otro programa, añade su comprobación.
 
 ## Límites
 

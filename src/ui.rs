@@ -199,6 +199,7 @@ pub async fn dispatch(app: &Arc<App>, method: &str, b: Value) -> Result<Value> {
             let id = s(&b, "id");
             app.verify_account(&id).await.map(|_| json!(true))
         }
+        "diag" => crate::diag::check(app, b["deep"] == true).await,
         "retitle" => retitle(app, &app.own_id(&s(&b, "id"))).await,
         "sudo_unlock" => app.sudo_unlock(&s(&b, "pw")).await.map(|_| json!(true)),
         "clone" => ops::git_clone(&s(&b, "url"), &s(&b, "parent")).await.map(|p| json!(p)),
@@ -260,6 +261,8 @@ fn state(app: &App) -> Value {
         "remote": cfg.remote,
         "remoteSeen": crate::api::last_seen(),
         "service": app.service,
+        "outbox": crate::inbox::pending(),
+        "diag": crate::diag::last(),
         "home": config::home(),
         "now": now(),
     })
@@ -286,7 +289,7 @@ fn call(app: &Arc<App>, method: &str, b: &Value) -> Result<Value> {
                 .into_iter()
                 .map(|r| json!({
                     "id": r.item.id, "title": r.item.title, "cwd": r.item.cwd, "mtime": r.item.mtime,
-                    "account": r.account, "name": r.name, "children": r.children,
+                    "account": r.account, "name": r.name, "children": r.children, "fork": r.fork, "forks": r.forks,
                 }))
                 .collect::<Vec<_>>())
         }
@@ -353,8 +356,24 @@ fn call(app: &Arc<App>, method: &str, b: &Value) -> Result<Value> {
             let l = live()?;
             let o = l.st.lock().unwrap().opts.clone();
             let (Some(repo), Some(branch), Some(dir)) = (o.repo, o.branch, o.worktree) else { bail!("esta sesión no usa un worktree") };
+            if app.worktree_shared(&l.id, &dir) {
+                bail!("otra conversación (una rama de esta) trabaja en este mismo worktree: elimínala antes o fusiona desde ahí");
+            }
             app.close_session(&l.id);
             git::remove_worktree(&repo, &dir, &branch)?;
+            json!(true)
+        }
+        "branch_preview" => app.fork_preview(&s(b, "id"), &s(b, "uuid"), &s(b, "mode"))?,
+        "branch_create" => app.fork(&s(b, "id"), &s(b, "uuid"), &s(b, "mode"), &s(b, "files"), b["name"].as_str())?,
+        "branch_tree" => app.branch_tree(&s(b, "id")),
+        "marks" => json!(app.marks_view(&s(b, "id"))),
+        "mark_add" => json!(app.add_mark(&s(b, "id"), b["uuid"].as_str(), &s(b, "name"))?),
+        "mark_rename" => {
+            app.rename_mark(&s(b, "id"), &s(b, "mark"), &s(b, "name"))?;
+            json!(true)
+        }
+        "mark_delete" => {
+            app.delete_mark(&s(b, "id"), &s(b, "mark"))?;
             json!(true)
         }
         "files" => json!(git::files(&s(b, "cwd"))),
@@ -426,6 +445,37 @@ fn call(app: &Arc<App>, method: &str, b: &Value) -> Result<Value> {
             cfg.save()?;
             json!(cfg.schedules)
         }
+        "diag_last" => crate::diag::last(),
+        "inbox_state" => crate::inbox::state(app),
+        "inbox_save" => {
+            let mut n: crate::inbox::Settings = serde_json::from_value(b["settings"].clone())?;
+            let mut cfg = app.cfg.write().unwrap();
+            // conectar un canal pasa por «inbox_connect», que instala lo necesario
+            n.mail &= cfg.inbox.mail;
+            n.whatsapp &= cfg.inbox.whatsapp;
+            cfg.inbox = n;
+            cfg.save()?;
+            json!(cfg.inbox)
+        }
+        "inbox_connect" => {
+            crate::inbox::connect(app, &s(b, "channel"))?;
+            json!(true)
+        }
+        "inbox_open" => {
+            crate::inbox::ensure(&s(b, "channel"))?;
+            json!(true)
+        }
+        "inbox_start" => json!(crate::inbox::start(app, &s(b, "prompt"))?),
+        "inbox_send" => {
+            let list: Vec<(String, Option<String>)> =
+                b["items"].as_array().into_iter().flatten().map(|i| (s(i, "id"), i["text"].as_str().map(String::from))).collect();
+            crate::inbox::approve(app, &list)?;
+            json!(true)
+        }
+        "inbox_discard" => {
+            crate::inbox::discard(app, &s(b, "id"))?;
+            json!(true)
+        }
         "schedule_run" => json!(crate::extra::run_schedule(app, &s(b, "id"))?),
         "term_list" => json!(crate::term::list(&s(b, "owner"))),
         "term_new" => {
@@ -433,6 +483,12 @@ fn call(app: &Arc<App>, method: &str, b: &Value) -> Result<Value> {
             let rows = b["rows"].as_u64().unwrap_or(24) as u16;
             let t = crate::term::create(app.clone(), &s(b, "owner"), &s(b, "cwd"), cols, rows)?;
             t.json()
+        }
+        "account_login" => account_login(app, b)?,
+        "account_token" => {
+            let tok: String = s(b, "token").split_whitespace().collect();
+            app.replace_token(&s(b, "id"), &tok)?;
+            json!(true)
         }
         "term_kill" => {
             crate::term::kill(&s(b, "id"));
@@ -468,7 +524,7 @@ fn call(app: &Arc<App>, method: &str, b: &Value) -> Result<Value> {
         }
         "settings" => app.update_settings(&live()?, &b["patch"])?,
         "delete_conv" => {
-            app.delete_conversation(&s(b, "id"), b["withChildren"] != false)?;
+            app.delete_conversation_full(&s(b, "id"), b["withChildren"] != false, b["withBranches"] == true)?;
             json!(true)
         }
         "account_add" => {
@@ -533,6 +589,89 @@ fn call(app: &Arc<App>, method: &str, b: &Value) -> Result<Value> {
         }
         _ => bail!("método desconocido: {method}"),
     })
+}
+
+/// Vuelve a iniciar sesión en una cuenta de Claude dentro de una terminal integrada (la interfaz la muestra
+/// en un diálogo). Con login de ~/.claude o carpeta propia: `claude auth login`. Con token: `claude setup-token`
+/// y, al terminar, se guarda el token que aparezca. Después se verifica la cuenta.
+fn account_login(app: &Arc<App>, b: &Value) -> Result<Value> {
+    let id = s(b, "id");
+    let acc = app.account(&id)?;
+    if acc.is_acp() {
+        bail!("esta cuenta no es de Claude");
+    }
+    let owner = format!("login:{id}");
+    for t in crate::term::list(&owner) {
+        crate::term::kill(t["id"].as_str().unwrap_or(""));
+    }
+    let token = acc.token_file.is_some();
+    let mut cmd = portable_pty::CommandBuilder::new(app.cfg.read().unwrap().bin());
+    cmd.cwd(config::home());
+    for k in config::Account::CLEAR_ENV {
+        cmd.env_remove(k);
+    }
+    for (k, v) in crate::extra::desktop_env() {
+        cmd.env(k, v); // para que `claude` abra el navegador aunque el núcleo corra como servicio
+    }
+    if token {
+        cmd.arg("setup-token");
+    } else {
+        for (k, v) in acc.env_vars()? {
+            cmd.env(k, v);
+        }
+        cmd.args(["auth", "login"]);
+        if let Some(e) = acc.email.as_deref().filter(|e| e.contains('@')) {
+            cmd.args(["--email", e]);
+        }
+    }
+    let rt = tokio::runtime::Handle::current();
+    let (app2, id2) = (app.clone(), id.clone());
+    let on_exit: crate::term::OnExit = Box::new(move |out| {
+        let tok = if token { find_token(&crate::term::plain(&out)) } else { None };
+        rt.spawn(async move {
+            let saved = match &tok {
+                Some(t) => app2.replace_token(&id2, t).map(|_| true),
+                None => Ok(false),
+            };
+            let r = match saved {
+                Err(e) => Err(e),
+                Ok(_) if token && tok.is_none() => Err(anyhow!("no encontré el token en la salida; pégalo a mano")),
+                Ok(_) => app2.verify_account(&id2).await.map(|_| ()),
+            };
+            let _ = app2.refresh_usage(&id2).await;
+            app2.emit(json!({"t": "login", "account": id2, "ok": r.is_ok(), "error": r.err().map(|e| e.to_string())}));
+        });
+    });
+    let cols = b["cols"].as_u64().unwrap_or(100) as u16;
+    let rows = b["rows"].as_u64().unwrap_or(24) as u16;
+    let t = crate::term::spawn(app.clone(), &owner, cmd, if token { "setup-token" } else { "login" }, cols, rows, Some(on_exit))?;
+    Ok(t.json())
+}
+
+/// El token de `claude setup-token` en el texto de la terminal (puede venir partido en varias líneas).
+fn find_token(text: &str) -> Option<String> {
+    const PRE: &str = "sk-ant-oat01-";
+    let i = text.rfind(PRE)?;
+    let ok = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    let mut tok = String::new();
+    let mut it = text[i..].chars().peekable();
+    loop {
+        while let Some(&c) = it.peek().filter(|c| ok(**c)) {
+            tok.push(c);
+            it.next();
+        }
+        // si quedó corto, la terminal lo partió: seguir tras el salto de línea y los bordes
+        if tok.len() >= 100 || it.peek().is_none_or(|c| !c.is_whitespace()) {
+            break;
+        }
+        while it.peek().is_some_and(|c| c.is_whitespace() || *c == '│') {
+            it.next();
+        }
+        if !it.peek().is_some_and(|c| ok(*c)) {
+            break;
+        }
+    }
+    (tok.len() >= 80).then_some(tok)
 }
 
 /// Abre una terminal para un paso interactivo (iniciar sesión, instalar). Solo acciones conocidas.
@@ -622,4 +761,17 @@ fn open_terminal(cmd: &str) -> Result<()> {
         }
     }
     bail!("no encontré una terminal (konsole, alacritty, kitty…)")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn token_partido() {
+        let tok = format!("sk-ant-oat01-{}AA", "a1B2_-".repeat(16));
+        let raw = format!("\x1b[2mYour token:\x1b[0m\r\n\x1b[2G{}\r\r\n\x1b[2G{}\r\r\n\r\nStore this token securely", &tok[..70], &tok[70..]);
+        assert_eq!(super::find_token(&crate::term::plain(raw.as_bytes())), Some(tok.clone()));
+        let one = format!("token:\r\n{tok}\r\n\r\nUse it with CLAUDE_CODE_OAUTH_TOKEN");
+        assert_eq!(super::find_token(&one), Some(tok));
+        assert_eq!(super::find_token("nada"), None);
+    }
 }

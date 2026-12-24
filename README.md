@@ -73,6 +73,19 @@ aprobados con un clic y conversaciones que siguen con otra cuenta cuando una se 
   (`/rename`), regenerar el título o borrarla.
 - Retoma cualquier conversación con cualquier cuenta.
 
+### Ramas de conversación: vuelve a un punto y sigue desde ahí
+
+- **Respaldar aquí**: marca cualquier mensaje con un nombre (o el último, desde el menú de la sesión o `Ctrl+P`). El marcador
+  se ve en el chat y en el panel de ramas.
+- **Continuar desde aquí** (botón de rama en cada mensaje o en un marcador): crea una conversación nueva con el historial
+  **exactamente igual** que en ese punto, sin lo que vino después. La original no cambia y cada rama sigue por su cuenta.
+- **Editar y reenviar**: corta justo antes de un mensaje tuyo y lo deja en el cuadro de texto para que lo cambies.
+- **Archivos**: la rama puede dejarlos como están, devolver la carpeta a ese punto (con los puntos de restauración) o trabajar
+  en un worktree propio con los archivos de ese momento, para que las ramas no se pisen.
+- **Panel de ramas**: la original, sus ramas en árbol (desde qué mensaje salió cada una) y los marcadores; abre o sigue
+  cualquiera. En el historial las ramas aparecen debajo de su conversación, como «… · rama 2» (renombrables).
+  Solo para conversaciones de Claude.
+
 <p align="center">
   <img src="docs/capturas/busqueda.png" alt="Búsqueda dentro del contenido de las conversaciones" width="800">
 </p>
@@ -80,7 +93,7 @@ aprobados con un clic y conversaciones que siguen con otra cuenta cuando una se 
 ### Sesiones «jefe»: un agente que dirige a otros
 
 Activa 👑 **Jefe** en una sesión y podrá crear sesiones en otras cuentas y motores, darles instrucciones, esperar sus
-resultados, leerlas y borrarlas (mediante un servidor MCP propio, `orquesta mcp`). Las tareas que crea aparecen como
+resultados, leerlas, ramificarlas desde un turno anterior y borrarlas (mediante un servidor MCP propio, `orquesta mcp`). Las tareas que crea aparecen como
 subconversaciones dentro del chat del jefe, con su estado, y los permisos que pidan los apruebas tú desde la interfaz.
 Pueden trabajar cada una en su propio worktree para no chocar entre sí.
 
@@ -159,6 +172,26 @@ Pueden trabajar cada una en su propio worktree para no chocar entre sí.
 <p align="center">
   <img src="docs/capturas/paleta.png" alt="Paleta de comandos en tema oscuro" width="800">
 </p>
+
+### Mensajes: tu correo y tu WhatsApp
+
+- **Lee, resume y responde** los correos de Thunderbird y los chats de WhatsApp (con [ZapZap](https://github.com/rafatosta/zapzap)).
+  Usa las sesiones que ya tienes iniciadas en esos programas: no pide contraseñas ni copia tokens.
+- **Nada sale sin tu aprobación.** Lo que redacta Claude queda en una bandeja, donde lo editas, envías o descartas. Si quieres,
+  puedes dejar que las respuestas salgan solas, por separado en cada canal.
+- **Conversaciones aisladas**: solo tienen acceso a tus mensajes, sin archivos, terminal, internet ni otros servidores MCP, para
+  que un correo malicioso no pueda usar al agente en tu contra. Solo con cuentas de Claude.
+- **Resumen automático** a la hora que elijas, con las tareas programadas.
+
+> WhatsApp no permite oficialmente automatizar cuentas personales. Con uso normal el riesgo es bajo, pero podría restringir la
+> tuya. Evita los envíos masivos.
+
+### Diagnóstico
+
+- Un panel que **prueba de verdad** cada pieza de la que depende Orquesta (Claude Code, cuentas, motores, servidores MCP, correo,
+  WhatsApp, git, terminal, servicio…) y dice cómo arreglar lo que falle.
+- Se revisa solo una vez al día y cuando se actualiza alguno de esos programas, y **avisa si algo que funcionaba deja de hacerlo**.
+- También desde la terminal: `orquesta diagnostico` (o `--completo`).
 
 ### `sudo` sin entregar tu contraseña
 

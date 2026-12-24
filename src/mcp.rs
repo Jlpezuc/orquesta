@@ -63,6 +63,18 @@ fn tools() -> Value {
             "inputSchema": {"type": "object", "required": ["session_id"], "properties": {"session_id": {"type": "string"}}}
         },
         {
+            "name": "branch_session",
+            "description": "Crea una rama de una sesión que tú creaste: una sesión nueva con el historial exactamente igual hasta un turno (la original no cambia). Sirve para probar otro camino desde un punto anterior sin arrastrar lo que vino después. Devuelve el session_id de la rama.",
+            "inputSchema": {"type": "object", "required": ["session_id"], "properties": {
+                "session_id": {"type": "string"},
+                "turn": {"type": "integer", "description": "Turno (instrucción enviada a la sesión) desde el que ramificar: 1 = el primero, -1 = el último (por defecto), -2 = el penúltimo…"},
+                "mode": {"type": "string", "enum": ["continue", "edit"], "description": "continue (por defecto): conserva ese turno con su respuesta. edit: corta justo antes de esa instrucción, para mandar otra en su lugar"},
+                "prompt": {"type": "string", "description": "Instrucción que se envía a la rama al crearla (en edit, la que reemplaza a la de ese turno)"},
+                "worktree": {"type": "boolean", "description": "La rama trabaja en un worktree aislado con los archivos de ese punto (para que no pise a la original)"},
+                "name": {"type": "string", "description": "Nombre corto para mostrar"}
+            }}
+        },
+        {
             "name": "delete_sessions",
             "description": "Elimina sesiones que tú creaste (y las que ellas crearon): quita la conversación y su registro en Orquesta. Las de Claude van a la papelera; las de OpenCode/Codex se borran definitivamente. Úsala solo si el usuario pide borrarlas o limpiar; no borres los archivos a mano. No elimina las que están trabajando (antes stop_session). Los ids salen de list_sessions.",
             "inputSchema": {"type": "object", "required": ["session_ids"], "properties": {
@@ -76,6 +88,7 @@ pub fn run_mcp() -> anyhow::Result<()> {
     let url = std::env::var("ORQUESTA_URL")?;
     let secret = std::env::var("ORQUESTA_SECRET")?;
     let session = std::env::var("ORQUESTA_SESSION")?;
+    let inbox = std::env::args().nth(2).as_deref() == Some("mensajes");
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -90,7 +103,7 @@ pub fn run_mcp() -> anyhow::Result<()> {
                 "serverInfo": {"name": "orquesta", "version": env!("CARGO_PKG_VERSION")}
             })),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": tools()})),
+            "tools/list" => Ok(json!({"tools": if inbox { crate::inbox::tools() } else { tools() }})),
             "tools/call" => {
                 let name = msg["params"]["name"].as_str().unwrap_or("");
                 let args = msg["params"]["arguments"].clone();

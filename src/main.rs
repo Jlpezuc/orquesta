@@ -1,11 +1,15 @@
 mod acp;
 mod api;
 mod app;
+mod branch;
+mod bridge;
 mod config;
+mod diag;
 mod extra;
 mod git;
 mod history;
 mod icon;
+mod inbox;
 mod mcp;
 mod ops;
 mod ui;
@@ -21,13 +25,18 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(|s| s.as_str()) {
         Some("mcp") => return mcp::run_mcp(),
+        Some("thunderbird") => return inbox::open_thunderbird(&args[2..]),
+        Some("diagnostico") => std::process::exit(diag::cli(args.iter().any(|a| a == "--completo"))?),
+        Some("instalar-correo") => return inbox::install_mail(&args[2..]),
         Some("askpass") => std::process::exit(mcp::run_askpass()),
         Some("icon") => {
             let size = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(256);
             return icon::write_png(std::path::Path::new(args.get(2).map(|s| s.as_str()).unwrap_or("orquesta.png")), size);
         }
+        // Thunderbird ejecuta el binario con la ruta del manifiesto y el id de su extensión
+        Some(p) if p.ends_with(&format!("/{}.json", bridge::MAIL_HOST)) => return bridge::run_mail_host(),
         Some("-h") | Some("--help") => {
-            println!("orquesta            abre la ventana (o se conecta al núcleo que ya corre en segundo plano)\norquesta --server   solo el núcleo (imprime la URL de la interfaz)");
+            println!("orquesta            abre la ventana (o se conecta al núcleo que ya corre en segundo plano)\norquesta --server   solo el núcleo (imprime la URL de la interfaz)\norquesta diagnostico [--completo]   comprueba que todo funcione");
             return Ok(());
         }
         _ => {}
@@ -104,6 +113,11 @@ fn main() -> anyhow::Result<()> {
         tokio::spawn(api::notices(app.clone()));
         tokio::spawn(api::reaper(app.clone()));
         tokio::spawn(app::notify_when_windowless(app.clone()));
+        tokio::spawn(inbox::idle(app.clone()));
+        tokio::spawn(diag::watch(app.clone()));
+        if app.cfg.read().unwrap().inbox.whatsapp || app.cfg.read().unwrap().inbox.mail {
+            let _ = inbox::unpack();
+        }
         extra::started();
         tokio::spawn(extra::scheduler(app.clone()));
         tokio::spawn(extra::watch_history(app.clone()));
@@ -262,7 +276,7 @@ fn attach(core: &Core) -> anyhow::Result<()> {
 }
 
 /// Electron del sistema (`electron`, `electron43`…) o el indicado en ORQUESTA_ELECTRON.
-fn find_electron() -> Option<PathBuf> {
+pub(crate) fn find_electron() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("ORQUESTA_ELECTRON") {
         return config::which(&p);
     }
