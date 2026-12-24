@@ -209,7 +209,8 @@ en ese momento. Puedes volver a bloquearlo cuando quieras.
 
 ### Conecta otras apps
 
-Orquesta ofrece una **API local** (socket Unix privado, sin abrir puertos) para que otras apps tuyas usen tus sesiones. Un
+Orquesta ofrece una **API local** (socket Unix privado, sin abrir puertos) para que otras apps tuyas usen tus sesiones y el
+dictado por voz. Un
 ejemplo es **Puente**, que da acceso a Orquesta desde el teléfono. Se puede desactivar en Ajustes. El contrato completo está
 en [API.md](API.md).
 
