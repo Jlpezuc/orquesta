@@ -711,7 +711,7 @@ pub fn started() -> u64 {
 
 /// Cuentas de Claude para pedir el título, en orden: la de la conversación, la predeterminada y el resto
 /// (por si alguna llegó a su límite).
-fn title_accounts(app: &App, prefer: Option<&str>) -> Vec<config::Account> {
+pub(crate) fn title_accounts(app: &App, prefer: Option<&str>) -> Vec<config::Account> {
     let cfg = app.cfg.read().unwrap();
     let mut v: Vec<config::Account> = cfg.accounts.iter().filter(|a| !a.is_acp()).cloned().collect();
     v.sort_by_key(|a| {

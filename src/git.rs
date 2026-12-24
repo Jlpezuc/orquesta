@@ -9,7 +9,7 @@ const MAX_DIFF: usize = 600 * 1024;
 
 fn git(cwd: &Path) -> Command {
     let mut c = Command::new("git");
-    c.arg("-C")
+    c.args(["-c", "core.quotePath=false", "-C"])
         .arg(cwd)
         .stdin(Stdio::null())
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -34,6 +34,36 @@ fn ok(cwd: &Path, args: &[&str]) -> Option<String> {
 
 pub fn root(cwd: &Path) -> Option<PathBuf> {
     ok(cwd, &["rev-parse", "--show-toplevel"]).map(PathBuf::from)
+}
+
+/// Raíz del repositorio principal (desde un worktree, la del original).
+pub fn main_root(cwd: &Path) -> Option<PathBuf> {
+    let r = root(cwd)?;
+    let common = ok(cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).map(PathBuf::from);
+    Some(match common {
+        Some(c) if c.file_name().is_some_and(|n| n == ".git") => c.parent().map(Path::to_path_buf).unwrap_or(r),
+        _ => r,
+    })
+}
+
+/// Archivos sin seguimiento e ignorados por el repositorio que además coinciden con `patterns`.
+pub fn ignored_matching(repo: &Path, patterns: &str) -> Result<Vec<String>> {
+    use std::io::Write;
+    let tmp = std::env::temp_dir().join(format!("orquesta-patrones-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&tmp, patterns)?;
+    let found = run(repo, &["ls-files", "-o", "-i", "-z", &format!("--exclude-from={}", tmp.display())]);
+    let _ = std::fs::remove_file(&tmp);
+    let found = found?;
+    if found.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut child = git(repo).args(["check-ignore", "-z", "--stdin"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("sin stdin"))?;
+    // en otro hilo: con listas largas git empieza a responder antes de leerlo todo
+    let w = std::thread::spawn(move || stdin.write_all(found.as_bytes()));
+    let out = child.wait_with_output()?;
+    let _ = w.join();
+    Ok(String::from_utf8_lossy(&out.stdout).split('\0').filter(|f| !f.is_empty()).map(String::from).collect())
 }
 
 fn has_head(cwd: &Path) -> bool {
@@ -89,6 +119,62 @@ fn parse_numstat(s: &str) -> std::collections::HashMap<String, (i64, i64)> {
     m
 }
 
+/// Con qué se compara «toda la rama»: (nombre, commit común). None si no hay commits propios que mostrar.
+/// En la rama principal es lo que falta por subir.
+pub fn base(repo: &Path) -> Option<(String, String)> {
+    let branch = ok(repo, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    let mut names: Vec<String> = vec![];
+    if let Some(main) = main_root(repo).filter(|m| m != repo) {
+        names.extend(ok(&main, &["rev-parse", "--abbrev-ref", "HEAD"])); // de donde salió el worktree
+    }
+    names.extend(ok(repo, &["rev-parse", "--abbrev-ref", "origin/HEAD"]).filter(|n| n != "origin/HEAD"));
+    names.extend(["main", "master", "origin/main", "origin/master"].map(String::from));
+    let own = |n: &String| *n == branch || n.strip_prefix("origin/") == Some(&branch);
+    let name = if names.iter().skip_while(|n| *n == "HEAD").find(|n| ok(repo, &["rev-parse", "--verify", "-q", n]).is_some()).is_some_and(own) {
+        ok(repo, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])?
+    } else {
+        names.into_iter().find(|n| n != "HEAD" && ok(repo, &["rev-parse", "--verify", "-q", n]).is_some())?
+    };
+    let sha = ok(repo, &["merge-base", &name, "HEAD"])?;
+    (Some(&sha) != ok(repo, &["rev-parse", "HEAD"]).as_ref()).then_some((name, sha))
+}
+
+/// ¿La carpeta está en la rama principal del repositorio?
+pub fn on_default_branch(repo: &Path) -> bool {
+    let b = ok(repo, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
+    match ok(repo, &["rev-parse", "--abbrev-ref", "origin/HEAD"]).filter(|n| n != "origin/HEAD") {
+        Some(d) => d.strip_prefix("origin/") == Some(&b),
+        None => matches!(b.as_str(), "main" | "master" | "HEAD"),
+    }
+}
+
+/// Archivos cambiados desde `rev` (commits de la rama más lo que esté sin commit).
+fn changed_since(repo: &Path, rev: &str) -> Vec<Value> {
+    let counts = parse_numstat(&ok(repo, &["diff", rev, "--numstat"]).unwrap_or_default());
+    let text = run(repo, &["diff", rev, "--name-status", "-z"]).unwrap_or_default();
+    let mut it = text.split('\0');
+    let mut files = vec![];
+    while let Some(code) = it.next().filter(|c| !c.is_empty()) {
+        let Some(mut path) = it.next() else { break };
+        if code.starts_with('R') || code.starts_with('C') {
+            path = it.next().unwrap_or(path);
+        }
+        let st = match &code[..1] {
+            "A" | "C" => "nuevo",
+            "D" => "borrado",
+            "R" => "renombrado",
+            "U" => "conflicto",
+            _ => "modificado",
+        };
+        let (add, del) = counts.get(path).copied().unwrap_or((0, 0));
+        files.push(json!({"path": path, "status": st, "add": add, "del": del}));
+        if files.len() >= 2000 {
+            break;
+        }
+    }
+    files
+}
+
 /// Estado del repositorio de una carpeta: rama, remoto, adelantos y archivos cambiados.
 pub fn status(cwd: &str) -> Value {
     let cwd = config::expand(cwd);
@@ -136,11 +222,17 @@ pub fn status(cwd: &str) -> Value {
                 .map(|b| b.iter().filter(|c| **c == b'\n').count() as i64)
                 .unwrap_or(-1);
         }
-        files.push(json!({"path": path, "status": st, "add": add, "del": del}));
+        files.push(json!({"path": path, "status": st, "add": add, "del": del, "untracked": code == "??"}));
         if files.len() >= 2000 {
             break;
         }
     }
+    let base = if head { base(&repo) } else { None };
+    let branch_files = base.as_ref().map(|(_, sha)| {
+        let mut v = changed_since(&repo, sha);
+        v.extend(files.iter().filter(|f: &&Value| f["untracked"] == true).cloned());
+        v
+    });
     json!({
         "isRepo": true,
         "root": repo,
@@ -151,19 +243,28 @@ pub fn status(cwd: &str) -> Value {
         "hasHead": head,
         "remote": ok(&repo, &["remote", "get-url", "origin"]),
         "linkedWorktree": git_dir.contains("/worktrees/") && git_dir != common,
+        "base": base.map(|(name, sha)| json!({
+            "name": name,
+            "commits": ok(&repo, &["rev-list", "--count", &format!("{sha}..HEAD")]).and_then(|n| n.parse::<u64>().ok()).unwrap_or(0),
+            "files": branch_files,
+        })),
+        "head": ok(&repo, &["rev-parse", "HEAD"]),
         "files": files,
         "hasGh": config::which("gh").is_some(),
     })
 }
 
-/// Diff de la carpeta de trabajo contra HEAD (incluye archivos nuevos). Con `path`, solo ese archivo.
-pub fn diff(cwd: &str, path: Option<&str>) -> Result<String> {
+/// Diff de la carpeta de trabajo contra HEAD (incluye archivos nuevos). Con `path`, solo ese archivo;
+/// con `branch`, contra el punto de donde salió la rama.
+pub fn diff(cwd: &str, path: Option<&str>, branch: bool) -> Result<String> {
     let cwd = config::expand(cwd);
     let repo = root(&cwd).ok_or_else(|| anyhow!("no es un repositorio git"))?;
     let mut out = String::new();
     let mut args: Vec<String> = vec!["diff".into(), "--no-color".into(), "--no-ext-diff".into()];
-    if has_head(&repo) {
-        args.push("HEAD".into());
+    match if branch { base(&repo) } else { None } {
+        Some((_, sha)) => args.push(sha),
+        None if has_head(&repo) => args.push("HEAD".into()),
+        None => {}
     }
     args.push("--".into());
     if let Some(p) = path {
@@ -258,7 +359,10 @@ pub fn merge_into(repo: &str, branch: &str) -> Result<String> {
 
 pub fn remove_worktree(repo: &str, dir: &str, branch: &str) -> Result<()> {
     let repo = PathBuf::from(repo);
-    run(&repo, &["worktree", "remove", "--force", dir])?;
+    // la sesión puede trabajar en una subcarpeta del worktree
+    let top = root(Path::new(dir)).filter(|t| *t != repo).map(|t| t.to_string_lossy().to_string()).unwrap_or_else(|| dir.to_string());
+    crate::setup::forget(dir);
+    run(&repo, &["worktree", "remove", "--force", &top])?;
     // La rama se conserva si tiene trabajo sin fusionar (-d falla en ese caso).
     let _ = run(&repo, &["branch", "-d", branch]);
     Ok(())

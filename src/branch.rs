@@ -445,6 +445,7 @@ impl App {
         opts.parent = None; // una rama no es una tarea de un jefe
         opts.engine_id = None;
         opts.want_worktree = false;
+        opts.pr = None; // lo sigue la conversación original
         let mut note = String::new();
         match files {
             "restore" => match &commit {
@@ -466,6 +467,7 @@ impl App {
                     let _ = crate::git::remove_worktree(&repo.to_string_lossy(), &work_s, &branch);
                     return Err(e);
                 }
+                crate::setup::prepare(self, &repo, &work_s);
                 opts.cwd = work_s.clone();
                 opts.worktree = Some(work_s);
                 opts.branch = Some(branch.clone());

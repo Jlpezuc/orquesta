@@ -17,7 +17,8 @@ el equipo. Requiere Electron del sistema (`electron`, `electron43`…; o la ruta
 
 ## Archivos que usa
 
-- `~/.config/orquesta/config.json` — cuentas, valores por defecto, favoritos, servidores MCP, prompts y tareas programadas.
+- `~/.config/orquesta/config.json` — cuentas, valores por defecto, favoritos, servidores MCP, prompts, tareas programadas y preparación
+  de worktrees.
 - `~/.config/orquesta/tokens/<cuenta>` — tokens (0600).
 - `~/.config/orquesta/api-token` — token de la API local (0600).
 - `~/.local/state/orquesta/` — metadatos de sesiones (`sessions.json`, incluido el origen de cada rama en `fork`), último
@@ -138,6 +139,33 @@ se gaste cuota, Electron dentro de un Xvfb y las imágenes tomadas por el protoc
 - **Bandeja** (`bandeja.json`): el envío lo hace el núcleo tras la aprobación, nunca el modelo. `unsure` = quizá salió.
 - **Sesión `inbox`**: `harden()` y `cli_args()` quitan herramientas, MCP, sudo y jefe en cada arranque.
 - `ORQUESTA_SYSROOT=<carpeta>` antepone una raíz a las rutas del sistema (pruebas).
+
+## Cambios, revisión y pull requests
+
+- **Preparación de worktrees** (`src/setup.rs`): configuración por repositorio en `projects` de `config.json`, nunca en el propio
+  repo (clonar uno ajeno no debe ejecutar nada). La copia es inmediata: archivos ignorados por git que coinciden con los patrones
+  (los tuyos, los de `.worktreeinclude` o `.env` y `.env.*`). El comando corre después en segundo plano; su registro queda junto al
+  worktree (`<nombre>.preparacion.log`) y la última línea lleva el código de salida. El agente lo sabe por el system prompt.
+- **Comentarios del diff**: viven en la ventana (`localStorage`, `orq.notes`) hasta que se mandan. Si el archivo cambia, se buscan por
+  el texto de su línea; los que no aparecen se muestran arriba con el código citado.
+- **Revisar** (`src/review.rs`): `claude -p` aparte con `--tools Read,Grep,Glob` y `--json-schema`, sin guardar nada en el historial. El
+  diff va con las líneas ya numeradas. En sesiones de OpenCode/Codex usa la cuenta de Claude predeterminada.
+- **PR** (`src/pr.rs`): una consulta GraphQL con `gh`, cada minuto si hay algo automático o pruebas en curso y cada cinco si no.
+  «Arreglar solo» manda una vez cada commit fallido y cada comentario, solo de personas con permisos en el repositorio (en un repo
+  público cualquiera puede comentar), y se apaga tras 5 intentos seguidos. «Fusionar solo» exige pruebas en verde, sin comentarios
+  pendientes, sin trabajo local por subir y 90 s de calma; `--match-head-commit` evita fusionar un commit que no se comprobó.
+- `ORQUESTA_PR_SECS` cambia el intervalo (pruebas, junto con un `gh` simulado en el `PATH`).
+
+## Dictado (`src/voice.rs`, `web/rec.js`)
+
+- `whisper-server` (paquete `whisper-cpp`; con `ggml-vulkan` usa la gráfica) y el modelo `large-v3-turbo` cuantizado, en `voz/` de la carpeta
+  de estado. La descarga se comprueba con su sha256. Arranca al pulsar el micrófono, escucha en 127.0.0.1 bajo una ruta secreta y se
+  cierra a los 5 min sin uso. Si no puede usar la gráfica, usa el procesador (unos 6 s por pasada en vez de 0,2 s).
+- La ventana captura a 16 kHz con un AudioWorklet y retranscribe el tramo en curso cada segundo; en una pausa, tras 10 s, lo cierra y
+  empieza otro. El detector de voz (Silero) es imprescindible: con silencio, Whisper se inventa frases.
+- `HINT` lleva solo vocabulario: con frases completas el modelo omitía o inventaba palabras (comprobado con audio cortado).
+- La ventana concede el micrófono solo a la propia interfaz, nunca a la vista previa. Para probar sin micrófono:
+  `--use-fake-device-for-media-stream --use-file-for-fake-audio-capture=<wav> --disable-features=AudioServiceSandbox,AudioServiceOutOfProcess`.
 
 ## Diagnóstico (`src/diag.rs`)
 

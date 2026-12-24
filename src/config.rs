@@ -58,6 +58,17 @@ pub struct Config {
     pub remote: Remote,
     /// Correo y WhatsApp (panel Mensajes).
     pub inbox: crate::inbox::Settings,
+    /// Cómo preparar los worktrees de cada repositorio (por ruta). Ver `setup.rs`.
+    pub projects: std::collections::BTreeMap<String, Project>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, Default)]
+#[serde(default)]
+pub struct Project {
+    /// Patrones (como en .gitignore) de los archivos ignorados que se copian. None = los habituales.
+    pub copy: Option<String>,
+    /// Comando que se ejecuta en el worktree recién creado.
+    pub setup: String,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -136,6 +147,7 @@ impl Default for Config {
             schedules: vec![],
             remote: Remote::default(),
             inbox: Default::default(),
+            projects: Default::default(),
         }
     }
 }

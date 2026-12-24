@@ -12,8 +12,12 @@ mod icon;
 mod inbox;
 mod mcp;
 mod ops;
+mod pr;
+mod review;
+mod setup;
 mod ui;
 mod term;
+mod voice;
 mod web;
 
 use std::path::PathBuf;
@@ -115,6 +119,8 @@ fn main() -> anyhow::Result<()> {
         tokio::spawn(app::notify_when_windowless(app.clone()));
         tokio::spawn(inbox::idle(app.clone()));
         tokio::spawn(diag::watch(app.clone()));
+        tokio::spawn(pr::watch(app.clone()));
+        tokio::spawn(voice::idle());
         if app.cfg.read().unwrap().inbox.whatsapp || app.cfg.read().unwrap().inbox.mail {
             let _ = inbox::unpack();
         }
@@ -151,6 +157,7 @@ fn main() -> anyhow::Result<()> {
     let _ = std::fs::remove_file(core_file());
     let _ = std::fs::remove_file(api::socket_path());
     term::kill_all();
+    voice::stop();
     let code = code?;
     // Al salir se detienen los procesos del CLI (kill_on_drop).
     rt.shutdown_timeout(std::time::Duration::from_secs(2));

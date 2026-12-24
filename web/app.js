@@ -49,6 +49,7 @@ const PROVIDERS = [
   ['mistral', 'Mistral', 'API key de console.mistral.ai'],
   ['xai', 'xAI (Grok)', 'API key de console.x.ai'],
 ];
+const isLocal = (m) => S.ocLocal.includes(String(m).split('/')[0]);
 const STATUS = {
   working: ['trabajando', 'var(--run)'],
   permission: ['pide permiso', 'var(--warn)'],
@@ -166,6 +167,7 @@ const ICONS = {
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
   eye: '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/>',
   list: '<path d="m3 6 1.5 1.5L7 5M3 13l1.5 1.5L7 12M11 6h10M11 13h10M11 19h10"/>',
+  mic: '<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v4"/>',
   wrench: '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.8-3.8a6 6 0 0 1-7.9 7.9l-6.9 6.9a2.1 2.1 0 0 1-3-3l6.9-6.9a6 6 0 0 1 7.9-7.9z"/>',
 };
 const SVGNS = 'http://www.w3.org/2000/svg';
@@ -242,11 +244,12 @@ async function copy(text, msg = 'Copiado') {
 
 // ================================================================ núcleo
 
-async function rpc(method, body = {}) {
+async function rpc(method, body = {}, signal) {
   const r = await fetch(`/ui/rpc/${method}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body),
+    signal,
   });
   if (r.status === 403) throw new Error('sin autorización: vuelve a abrir Orquesta');
   const j = await r.json();
@@ -267,7 +270,7 @@ async function act(method, body, okMsg) {
 
 const S = {
   accounts: [], sessions: [], history: [], defaults: { model: 'opus', effort: 'high', permission_mode: 'acceptEdits' },
-  favorites: [], ocModels: [], sudo: false, hasCodex: false, hasAdapter: false, home: '', defaultAccount: null,
+  favorites: [], ocModels: [], ocLocal: [], sudo: false, hasCodex: false, hasAdapter: false, home: '', defaultAccount: null,
   filter: store.get('filter', null), query: '', accCards: new Set(store.get('accCards', [])),
   kids: {}, kidsOpen: new Set(store.get('kidsOpen', [])), drafts: {}, opening: null, buffer: [], refreshing: false,
   // sesiones que terminaron sin que las vieras (bandeja de atención)
@@ -275,6 +278,10 @@ const S = {
   closeMode: store.get('closeMode', 'ask'),
   groupBy: store.get('groupBy', 'date'),
   git: {}, // cwd -> estado de git
+  gitScope: {}, gitMsg: {}, // por sesión: qué cambios se ven y el mensaje de commit a medias
+  notes: store.get('notes', {}), // por sesión: comentarios sobre el diff sin mandar
+  reviews: {}, // por sesión: revisión en curso
+  pr: {}, // por sesión: {pr, at, error}
   files: {}, // cwd -> {t, list} para las menciones con @
 };
 const saveUnread = () => store.set('unread', [...S.unread]);
@@ -579,6 +586,10 @@ function onEvent(m) {
         forPanesShowing(s.opts.parent, renderTasks);
       }
       forPanesShowing(s.id, updateCurrent);
+      if (JSON.stringify([prev?.setup, prev?.opts.pr]) !== JSON.stringify([s.setup, s.opts.pr])) {
+        if (s.setup?.status === 'error' && prev?.setup?.status === 'running') toast(`Falló la preparación del worktree de «${sessTitle(s)}»`, 'err');
+        forPanesShowing(s.id, () => { if (P().side === 'git') renderGitPanel(); });
+      }
       scheduleSide();
       break;
     }
@@ -637,6 +648,19 @@ function onEvent(m) {
       S.panes.forEach((p, i) => p.view && withPane(i, renderToolbar));
       scheduleSide();
       break;
+    case 'voice': S.voiceEvent?.(m); break;
+    case 'pr': {
+      if (m.pr) S.pr[m.sid] = { ...S.pr[m.sid], pr: m.pr, at: now(), error: null };
+      const s = session(m.sid);
+      for (const n of m.news || []) {
+        const bad = /fall|no se pudo|dejé/.test(n);
+        toast(s ? `${n} · «${sessTitle(s)}»` : n, bad ? 'warn' : 'info');
+        notify('Orquesta', n, m.sid);
+      }
+      renderPr(m.sid);
+      forPanesShowing(m.sid, renderHeader);
+      break;
+    }
     case 'diag':
       S.diagEvent?.(m);
       if (m.state === 'done') {
@@ -659,7 +683,7 @@ async function loadState() {
     const st = await rpc('state');
     Object.assign(S, {
       accounts: st.accounts, sessions: st.sessions, sudo: st.sudo, defaults: st.defaults, favorites: st.favorites,
-      ocModels: st.ocModels, hasCodex: st.hasCodex, hasAdapter: st.hasAdapter, home: st.home, defaultAccount: st.defaultAccount,
+      ocModels: st.ocModels, ocLocal: st.ocLocal || [], hasCodex: st.hasCodex, hasAdapter: st.hasAdapter, home: st.home, defaultAccount: st.defaultAccount,
       mcpServers: st.mcpServers, prompts: st.prompts, schedules: st.schedules,
       remote: st.remote, remoteSeen: st.remoteSeen, service: st.service, outbox: st.outbox, diag: st.diag,
     });
@@ -681,7 +705,7 @@ function reloadAccounts() {
   accTimer = setTimeout(async () => {
     try {
       const st = await rpc('state');
-      Object.assign(S, { accounts: st.accounts, ocModels: st.ocModels, hasCodex: st.hasCodex, hasAdapter: st.hasAdapter, defaultAccount: st.defaultAccount, favorites: st.favorites });
+      Object.assign(S, { accounts: st.accounts, ocModels: st.ocModels, ocLocal: st.ocLocal || [], hasCodex: st.hasCodex, hasAdapter: st.hasAdapter, defaultAccount: st.defaultAccount, favorites: st.favorites });
       scheduleSide();
       S.panes.forEach((p, i) => p.view && withPane(i, renderToolbar));
     } catch {}
@@ -1414,8 +1438,9 @@ function buildChat(s) {
   const attachBtn = ib('paperclip', 'Adjuntar imagen (también puedes pegarla o arrastrarla)', () => fileInp.click(), 'sm');
   const promptBtn = ib('bookmark', 'Prompts guardados', () => promptsMenu(promptBtn), 'sm');
   const shotBtn = ib('crop', 'Capturar una zona de la pantalla (Ctrl+Shift+S)', captureScreen, 'sm');
+  const micBtn = micButton(ta, { sid: s.id, send: sendCurrent });
   const composer = h('div', { class: 'composer' }, slash, thumbs, ta,
-    h('div', { class: 'comp-row' }, attachBtn, shotBtn, promptBtn, fileInp, hint, h('div', { class: 'grow' }), btns));
+    h('div', { class: 'comp-row' }, attachBtn, shotBtn, promptBtn, fileInp, hint, h('div', { class: 'grow' }), micBtn, btns));
   const jump = h('button', { class: 'jump', type: 'button', hidden: true, tip: 'Ir al final de la conversación',
     onclick: () => scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' }) },
   ic('arrowDown'), h('span', { class: 'jump-new' }, 'Nuevos mensajes'));
@@ -1598,7 +1623,7 @@ function renderMain() {
   const keys = [
     ['Ctrl N', 'Nueva sesión'], ['Ctrl P', 'Ir a cualquier sitio'], ['Ctrl J', 'La que te necesita'],
     ['Ctrl 1…9', 'Sesión abierta'], ['Ctrl E', 'Archivos'], ['Ctrl G', 'Cambios (git)'], ['Ctrl T', 'Terminal'],
-    ['Ctrl F', 'Buscar en el chat'], ['Ctrl D', 'Dividir la vista'], ['Alt ← →', 'Cambiar de panel'], ['@', 'Mencionar un archivo'], ['/', 'Comandos y prompts'],
+    ['Ctrl F', 'Buscar en el chat'], ['Ctrl M', 'Dictar'], ['Ctrl D', 'Dividir la vista'], ['Alt ← →', 'Cambiar de panel'], ['@', 'Mencionar un archivo'], ['/', 'Comandos y prompts'],
   ];
   const card = (title, sub, status, color, onclick) => h('button', { class: 'rcard', type: 'button', onclick },
     h('div', { class: 'rc-title' }, mark(status, color), h('span', { class: 'ellipsis' }, title)),
@@ -1705,8 +1730,10 @@ function renderHeader() {
     o.parent ? h('button', { class: 'back', type: 'button', tip: 'Ir a la sesión jefe que la dirige', onclick: () => select(o.parent) }, ic('arrowLeft'), 'Jefe') : null,
     title,
     h('span', { class: 'chat-cwd ellipsis', tip: `${o.cwd}\n(clic para copiar)`, onclick: () => copy(o.cwd, 'Ruta copiada') }, shortPath(o.repo || o.cwd)),
-    o.worktree ? h('span', { class: 'badge wt', tip: `Worktree aislado en ${o.worktree}` }, 'worktree') : null,
+    o.worktree ? h('span', { class: 'badge wt', tip: `Worktree aislado en ${o.worktree}` }, s.setup?.status === 'running' ? 'preparando worktree…' : 'worktree') : null,
     gitChip,
+    o.pr?.state === 'open' ? h('button', { class: 'branch-chip', type: 'button', tip: `PR #${o.pr.number}: ${{ ok: 'pasaron las pruebas', fail: 'hay pruebas fallidas', pending: 'pruebas en curso', cancel: 'pruebas canceladas' }[o.pr.checks] || 'sin pruebas'}${o.pr.open_threads ? `, ${plural(o.pr.open_threads, 'comentario')} sin resolver` : ''}`, onclick: () => toggleSide('git', true) },
+      h('span', { class: 'dot', vars: { '--c': o.pr.checks === 'fail' ? 'var(--bad)' : o.pr.checks === 'pending' ? 'var(--run)' : o.pr.open_threads ? 'var(--warn)' : o.pr.checks === 'ok' ? 'var(--ok)' : 'var(--weak)' } }), `PR #${o.pr.number}`) : null,
     forkChip(s),
     h('div', { class: 'grow' }),
     h('span', { class: 'pill' + (['idle', 'stopped', 'stopping'].includes(s.status) ? ' quiet' : ''), vars: { '--c': stColor } },
@@ -2469,21 +2496,372 @@ function refreshGit(delay = 0) {
 
 const GIT_ST = { nuevo: ['A', 'var(--ok)'], modificado: ['M', 'var(--warn)'], borrado: ['D', 'var(--bad)'], renombrado: ['R', 'var(--run)'], conflicto: ['!', 'var(--bad)'] };
 
-function diffView(text) {
+// ---- comentarios sobre el diff: los tuyos y los de la revisión, hasta que se mandan al agente
+
+const NOTE_SEV = { alta: 'var(--bad)', media: 'var(--warn)', baja: 'var(--weak)' };
+const notesOf = (sid) => S.notes[sid] || [];
+function setNotes(sid, list) {
+  delete S.notes[sid];
+  if (list.length) S.notes[sid] = list;
+  const keys = Object.keys(S.notes); // las más antiguas, fuera
+  for (const k of keys.slice(0, Math.max(0, keys.length - 60))) delete S.notes[k];
+  store.set('notes', S.notes);
+}
+
+/** Líneas de un diff con su archivo y su número en la versión vieja y la nueva. */
+function parseDiff(text) {
+  const rows = [];
+  let path = '', o = 0, n = 0, leftO = 0, leftN = 0;
+  const lines = text.split('\n');
+  if (lines[lines.length - 1] === '') lines.pop();
+  for (const line of lines) {
+    if (leftO <= 0 && leftN <= 0) {
+      if (line.startsWith('diff --git')) { path = line.replace(/^diff --git "?a\/(.*?)"? "?b\/.*/, '$1'); rows.push({ k: 'file', path, text: path }); continue; }
+      if (line.startsWith('+++ ') && !line.startsWith('+++ /dev/null')) { // tras un renombre manda el nombre nuevo
+        path = line.slice(4).replace(/^"?b\//, '').replace(/["\t]+$/, '');
+        const f = rows.findLast((r) => r.k === 'file');
+        if (f) f.path = f.text = path;
+        continue;
+      }
+      const m = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+      if (m) {
+        [o, leftO, n, leftN] = [+m[1], +(m[2] ?? 1), +m[3], +(m[4] ?? 1)];
+        rows.push({ k: 'hunk', path, text: line });
+      } else if (/^(Binary files|GIT binary|… )/.test(line)) rows.push({ k: 'info', path, text: line });
+      continue;
+    }
+    const c = line[0];
+    if (c === '\\') continue;
+    if (c === '+') { rows.push({ k: 'add', path, side: 'new', n: n++, text: line }); leftN--; }
+    else if (c === '-') { rows.push({ k: 'del', path, side: 'old', n: o++, text: line }); leftO--; }
+    else { rows.push({ k: 'ctx', path, side: 'new', n: n++, text: line || ' ' }); o++; leftO--; leftN--; }
+  }
+  return rows;
+}
+
+/** Fila a la que pertenece un comentario: la misma línea o, si el archivo cambió, la más cercana con ese texto. */
+function anchorOf(rows, note) {
+  const same = rows.filter((r) => r.n != null && r.path === note.path);
+  const want = note.code?.length ? note.code[note.code.length - 1] : null;
+  const exact = same.find((r) => r.side === note.side && r.n === note.to);
+  if (exact && (want == null || exact.text.slice(1) === want)) return exact;
+  if (want == null) return note.by ? same.filter((r) => r.side === note.side && r.n <= note.to).pop() : null;
+  if (!want.trim()) return null;
+  return same.filter((r) => r.text.slice(1) === want).sort((x, y) => Math.abs(x.n - note.to) - Math.abs(y.n - note.to))[0] || null;
+}
+
+const noteWhere = (x) => `${x.path}${x.to ? `:${x.from === x.to ? x.to : `${x.from}-${x.to}`}` : ''}${x.side === 'old' ? ' (línea borrada)' : ''}`;
+
+function diffView(text, sid, sel) {
   const pre = h('div', { class: 'diff' });
-  if (!text.trim()) { pre.append(h('div', { class: 'empty' }, 'Sin cambios.')); return pre; }
+  const rows = parseDiff(text);
+  if (!rows.length) pre.append(h('div', { class: 'empty' }, 'Sin cambios.'));
   const frag = document.createDocumentFragment();
-  for (const line of text.split('\n')) {
-    let cls = 'dl';
-    if (line.startsWith('diff --git')) { frag.append(h('div', { class: 'dfile' }, line.replace(/^diff --git a\/(.*?) b\/.*/, '$1'))); continue; }
-    if (/^(index |--- |\+\+\+ |new file mode|deleted file mode|similarity index|rename (from|to))/.test(line)) continue;
-    if (line.startsWith('@@')) cls = 'dl hunk';
-    else if (line.startsWith('+')) cls = 'dl add';
-    else if (line.startsWith('-')) cls = 'dl del';
-    frag.append(h('div', { class: cls }, line || ' '));
+  for (const r of rows) {
+    r.el = r.k === 'file' ? h('div', { class: 'dfile' }, r.text)
+      : h('div', { class: 'dl ' + r.k, 'data-n': r.n ?? null }, r.text);
+    r.el._row = r;
+    frag.append(r.el);
   }
   pre.append(frag);
+  pre._rows = rows;
+
+  const gutter = (e) => {
+    const el = e.target.closest?.('.dl[data-n]');
+    return el && e.clientX - Math.max(el.getBoundingClientRect().left, pre.parentElement.getBoundingClientRect().left) < 46 ? el._row : null;
+  };
+  // clic en el número: comentar esa línea; arrastrar: varias
+  pre.addEventListener('mousedown', (e) => {
+    const a = e.button === 0 && gutter(e);
+    if (!a) return;
+    e.preventDefault();
+    let b = a;
+    const range = () => {
+      const [i, j] = [rows.indexOf(a), rows.indexOf(b)].sort((x, y) => x - y);
+      return rows.slice(i, j + 1);
+    };
+    const paint = () => { const on = new Set(range()); for (const r of rows) r.el.classList.toggle('sel', on.has(r)); };
+    paint();
+    const move = (ev) => {
+      const r = document.elementFromPoint(ev.clientX, ev.clientY)?.closest?.('.dl[data-n]')?._row;
+      if (!r || r === b || r.path !== a.path || !pre.contains(r.el)) return;
+      b = r;
+      paint();
+    };
+    const up = () => {
+      removeEventListener('mousemove', move);
+      removeEventListener('mouseup', up);
+      for (const r of rows) r.el.classList.remove('sel');
+      const picked = range().filter((r) => r.n != null);
+      const last = picked[picked.length - 1];
+      const nums = picked.filter((r) => r.side === last.side).map((r) => r.n);
+      editNote(pre, sid, { path: last.path, side: last.side, from: Math.min(...nums), to: last.n, code: picked.slice(-30).map((r) => r.text.slice(1)), marks: picked.slice(-30).map((r) => r.text[0]), text: '' }, last);
+    };
+    addEventListener('mousemove', move);
+    addEventListener('mouseup', up);
+  });
+  paintNotes(pre, sid, sel);
   return pre;
+}
+
+/** Pinta los comentarios guardados bajo su línea; los que ya no la encuentran van arriba con el código citado. */
+function paintNotes(pre, sid, sel) {
+  pre.querySelectorAll('.dnote:not(.editing)').forEach((x) => x.remove());
+  const lost = [];
+  for (const x of notesOf(sid)) {
+    if (sel && x.path !== sel) continue;
+    const at = anchorOf(pre._rows, x);
+    if (!at) { lost.push(x); continue; }
+    let last = at.el;
+    while (last.nextElementSibling?.classList.contains('dnote')) last = last.nextElementSibling;
+    last.after(noteCard(pre, sid, x, at, sel));
+  }
+  for (const x of lost.reverse()) pre.prepend(noteCard(pre, sid, x, null, sel));
+}
+
+function noteCard(pre, sid, x, at, sel) {
+  const drop = () => { setNotes(sid, notesOf(sid).filter((y) => y.id !== x.id)); paintNotes(pre, sid, sel); renderNoteBar(sid); };
+  return h('div', { class: 'dnote' + (x.by ? ' rev' : '') },
+    h('div', { class: 'dn-head' },
+      x.by ? h('span', { class: 'dn-sev', vars: { '--c': NOTE_SEV[x.sev] || 'var(--weak)' } }, `Revisión · ${x.sev}`) : null,
+      h('span', { class: 'ellipsis' }, at ? (x.from !== x.to ? `Líneas ${x.from}-${x.to}` : x.by ? '' : `Línea ${x.to}`) : noteWhere(x)),
+      h('div', { class: 'grow' }),
+      ib('pencil', 'Editar', () => editNote(pre, sid, x, at)),
+      ib('x', 'Quitar', drop)),
+    at || !x.code?.length ? null : h('pre', { class: 'dn-code' }, x.code.slice(-6).join('\n')),
+    h('div', { class: 'dn-text selectable' }, x.text));
+}
+
+function editNote(pre, sid, x, at) {
+  const prev = pre.querySelector('.dnote.editing');
+  if (prev) prev._save(); // no perder lo que ya estaba escrito
+  const ta = h('textarea', { class: 'inp', rows: 3, placeholder: 'Qué quieres que cambie aquí' });
+  ta.value = x.text;
+  const sel = pre._sel;
+  const save = () => {
+    const text = ta.value.trim();
+    box.remove();
+    const list = notesOf(sid);
+    if (!text) { if (!x.id) { paintNotes(pre, sid, sel); return; } setNotes(sid, list.filter((y) => y.id !== x.id)); }
+    else if (x.id) setNotes(sid, list.map((y) => (y.id === x.id ? { ...y, text } : y)));
+    else setNotes(sid, [...list, { ...x, id: crypto.randomUUID(), text }]);
+    paintNotes(pre, sid, sel);
+    renderNoteBar(sid);
+  };
+  const cancel = () => { box.remove(); paintNotes(pre, sid, sel); };
+  const box = h('div', { class: 'dnote editing' },
+    h('div', { class: 'dn-head' }, h('span', { class: 'ellipsis' }, noteWhere(x))),
+    ta,
+    h('div', { class: 'hstack' }, h('button', { class: 'btn small primary', type: 'button', onclick: save }, 'Guardar'),
+      h('button', { class: 'btn small ghost', type: 'button', onclick: cancel }, 'Cancelar'), h('div', { class: 'grow' }), kbds('Ctrl Enter')));
+  box._save = save;
+  ta.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); save(); }
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cancel(); }
+  });
+  if (x.id) {
+    const card = [...pre.querySelectorAll('.dnote:not(.editing)')].find((c) => c.querySelector('.dn-text')?.textContent === x.text);
+    if (card) card.replaceWith(box); else pre.prepend(box);
+  } else at.el.after(box);
+  ta.focus();
+}
+
+/** Texto para el agente con todos los comentarios. */
+function notesText(list) {
+  const one = (x, i) => {
+    const code = (x.code || []).map((l, k) => (x.marks?.[k] || ' ') + l);
+    const fence = code.some((l) => l.includes('```')) ? '~~~~' : '```';
+    return `${i + 1}. \`${noteWhere(x)}\`\n${code.length ? `${fence}diff\n${code.join('\n')}\n${fence}\n` : ''}${x.text}`;
+  };
+  return `Comentarios sobre los cambios. Aplícalos todos; si alguno no te parece correcto, no lo apliques y dime por qué.\n\n${list.map(one).join('\n\n')}`;
+}
+
+async function sendNotes(sid) {
+  for (const p of S.panes) p.view?.panel?.body?.querySelector?.('.dnote.editing')?._save(); // lo que esté a medio escribir también va
+  const list = notesOf(sid);
+  if (!list.length) return;
+  if (await act('send', { sid, text: notesText(list) }) === undefined) return;
+  const sent = new Set(list.map((x) => x.id));
+  setNotes(sid, notesOf(sid).filter((x) => !sent.has(x.id)));
+  forPanesShowing(sid, () => { S.chat?.toBottom(); if (P().side === 'git') renderGitPanel(); });
+}
+
+/** Barra bajo el diff: comentarios pendientes de mandar y la revisión en curso. */
+function renderNoteBar(sid) {
+  forPanesShowing(sid, () => {
+    const bar = S.view.panel.body?._notes;
+    if (!bar) return;
+    const n = notesOf(sid).length, r = S.reviews[sid];
+    bar.hidden = !n && !r;
+    fill(bar,
+      r ? h('div', { class: 'hstack nowrap' }, h('span', { class: 'eq' }, h('i'), h('i'), h('i')), h('span', { class: 'help' }, 'Revisando los cambios; puede tardar unos minutos'),
+        h('div', { class: 'grow' }), h('button', { class: 'btn small ghost', type: 'button', onclick: () => r.abort() }, 'Cancelar')) : null,
+      n ? h('div', { class: 'hstack nowrap' }, ic('message'), h('span', null, plural(n, 'comentario')), h('div', { class: 'grow' }),
+        h('button', { class: 'btn small ghost', type: 'button', onclick: () => confirmModal('Descartar comentarios', `Se borran ${n === 1 ? 'el comentario' : `los ${n} comentarios`} sin mandarlos.`, 'Descartar', () => {
+          setNotes(sid, []);
+          forPanesShowing(sid, () => { if (P().side === 'git') renderGitPanel(); });
+        }) }, 'Descartar'),
+        h('button', { class: 'btn small primary', type: 'button', onclick: () => sendNotes(sid) }, 'Enviar al agente')) : null);
+  });
+}
+
+/** Otra instancia de Claude (solo lectura) busca errores en los cambios y deja comentarios en el diff. */
+async function startReview(sid, scope) {
+  if (S.reviews[sid]) return;
+  const ctrl = new AbortController();
+  S.reviews[sid] = ctrl;
+  renderNoteBar(sid);
+  try {
+    const r = await rpc('review', { sid, scope }, ctrl.signal);
+    const found = r.comments.map((c) => ({ id: crypto.randomUUID(), by: 'rev', sev: c.severity, path: c.path.replace(/^\.\//, ''), side: 'new', from: c.line, to: c.line, text: c.text }));
+    setNotes(sid, [...notesOf(sid).filter((x) => x.by !== 'rev'), ...found]);
+    const s = session(sid);
+    const cost = r.cost ? ` ($${r.cost.toFixed(2)})` : '';
+    toast(found.length ? `Revisión lista: ${plural(found.length, 'comentario')}${cost}` : `La revisión no encontró problemas${cost}`);
+    if (s) notify('Orquesta: revisión lista', `«${sessTitle(s)}»: ${found.length ? plural(found.length, 'comentario') : 'sin problemas'}`, sid);
+  } catch (e) {
+    if (e.name !== 'AbortError') toast('Revisión: ' + e.message, 'err');
+  } finally {
+    delete S.reviews[sid];
+    forPanesShowing(sid, () => { if (P().side === 'git') renderGitPanel(); });
+  }
+}
+
+// ---- pull request de la sesión
+
+const PR_STATE = { open: ['Abierto', 'var(--ok)'], merged: ['Fusionado', 'var(--accent)'], closed: ['Cerrado', 'var(--bad)'] };
+const CHECK = { ok: ['✓', 'var(--ok)'], fail: ['✗', 'var(--bad)'], pending: ['●', 'var(--run)'], cancel: ['–', 'var(--weak)'] };
+const METHOD = { merge: 'Fusionar (merge commit)', squash: 'Fusionar en un solo commit (squash)', rebase: 'Fusionar con rebase' };
+
+async function loadPr(sid, refresh = false) {
+  const c = (S.pr[sid] ||= {});
+  if (c.loading) return;
+  c.loading = true;
+  renderPr(sid);
+  try {
+    const r = await rpc('pr_status', { sid, refresh });
+    c.pr = r.pr;
+    c.error = null;
+  } catch (e) {
+    c.error = e.message;
+  }
+  c.at = now();
+  c.loading = false;
+  renderPr(sid);
+}
+
+function renderPr(sid) {
+  forPanesShowing(sid, () => {
+    const box = S.view.panel.body?._pr;
+    if (box) { fill(box, prCard(session(sid))); box.hidden = !box.children.length; }
+    const b = S.view.panel.body?._prBtn;
+    if (b) b.hidden = S.pr[sid]?.pr?.state === 'open';
+  });
+}
+
+function prCard(s) {
+  const c = S.pr[s.id];
+  const p = c?.pr, w = s.opts.pr;
+  if (!p) return c?.error && w ? h('div', { class: 'help warn' }, `PR #${w.number}: ${c.error}`) : null;
+  const sid = s.id;
+  const open = p.state === 'open';
+  const [label, color] = p.draft && open ? ['Borrador', 'var(--weak)'] : PR_STATE[p.state] || [p.state, 'var(--weak)'];
+  const link = (url) => (url ? () => window.open(url, '_blank') : null);
+  const count = (k) => p.checks.filter((x) => x.state === k).length;
+  const [fail, pend, ok] = [count('fail'), count('pending'), count('ok')];
+  const sum = !p.checks.length ? 'Sin pruebas' : fail ? `Fallan ${fail} de ${p.checks.length} pruebas${pend ? `, ${pend} en curso` : ''}` : pend ? `Pruebas en curso (${ok} de ${p.checks.length} listas)` : p.overall === 'cancel' ? 'Pruebas canceladas' : `Pasaron las ${p.checks.length} pruebas`;
+  const fold = (key, text, col, kids) => {
+    const on = c[key];
+    return [h('button', { class: 'pr-line', type: 'button', disabled: !kids.length, onclick: () => { c[key] = !on; renderPr(sid); } },
+      h('span', { class: 'dot', vars: { '--c': col } }), h('span', null, text), kids.length ? ic(on ? 'chevU' : 'chevD') : null),
+    on ? h('div', { class: 'pr-list' }, kids) : null];
+  };
+  const checks = [...p.checks].sort((a, b) => 'fpco'.indexOf(a.state[0]) - 'fpco'.indexOf(b.state[0])).map((k) => h('div', { class: 'pr-item' + (k.url ? ' link' : ''), onclick: link(k.url) },
+    h('span', { style: `color:${CHECK[k.state][1]}` }, CHECK[k.state][0]), h('span', { class: 'ellipsis' }, k.group ? `${k.group} / ${k.name}` : k.name)));
+  const comments = p.comments.map((k) => h('div', { class: 'pr-comment link', onclick: link(k.url) },
+    h('div', { class: 'help' }, `${k.author}${k.path ? ` · ${k.path}${k.line ? ':' + k.line : ''}` : ''}${k.kind === 'thread' ? ' · sin resolver' : ''}`),
+    h('div', { class: 'dn-text' }, k.texts.map((t) => t.text).join('\n').slice(0, 600))));
+  const others = p.comments.length - p.threads;
+  const conflict = p.mergeable === 'CONFLICTING';
+  const set = async (patch) => { if (await act('pr_set', { sid, ...patch })) renderPr(sid); };
+  const doMerge = (m) => confirmModal('Fusionar el PR', [`«${p.title}» se fusiona en «${p.base}» en GitHub.`,
+    fail || pend ? ` Ojo: ${sum.toLowerCase()}.` : '', p.threads ? ` Hay ${plural(p.threads, 'comentario')} sin resolver.` : ''].join(''), 'Fusionar', async () => {
+    await act('pr_merge', { sid, method: m, head: p.head });
+    loadPr(sid, true);
+  });
+  const mergeBtn = h('button', { class: 'btn small', type: 'button', disabled: conflict || p.draft || !p.canMerge, tip: conflict ? 'Tiene conflictos con la rama de destino' : !p.canMerge ? 'No tienes permiso para fusionar en este repositorio' : METHOD[p.method], onclick: () => doMerge(p.method) }, 'Fusionar');
+  return h('div', { class: 'pr-card' },
+    h('div', { class: 'hstack nowrap' },
+      h('button', { class: 'pr-title ellipsis', type: 'button', tip: `${p.title}\nAbrir en GitHub`, onclick: link(p.url) }, `#${p.number} ${p.title}`),
+      h('span', { class: 'badge', style: `color:${color}` }, label),
+      ib('refresh', 'Actualizar', () => loadPr(sid, true), c.loading ? 'spin' : '')),
+    c.error ? h('div', { class: 'help warn' }, c.error) : null,
+    open ? [
+      fold('showChecks', sum, fail ? 'var(--bad)' : pend ? 'var(--run)' : ok ? 'var(--ok)' : 'var(--weak)', checks),
+      p.comments.length ? fold('showComments', p.threads ? `${plural(p.threads, 'comentario')} de revisión sin resolver${others ? ` y ${others} más` : ''}` : plural(others, 'comentario'), p.threads ? 'var(--warn)' : 'var(--weak)', comments) : null,
+      conflict ? h('div', { class: 'help warn' }, `Tiene conflictos con «${p.base}».`) : null,
+      h('div', { class: 'hstack' },
+        fail || p.threads || others ? h('button', { class: 'btn small primary', type: 'button', tip: 'Le manda los registros de las pruebas fallidas y los comentarios', onclick: async (e) => {
+          const b = e.currentTarget;
+          b.disabled = true;
+          if (await act('pr_fix', { sid })) S.chat?.toBottom();
+          b.disabled = false;
+        } }, ic('sparkle'), 'Que lo arregle el agente') : null,
+        conflict ? h('button', { class: 'btn small primary', type: 'button', onclick: () => sendText(`El PR #${p.number} tiene conflictos con «${p.base}». Trae los últimos cambios (git fetch), fusiona origin/${p.base} en esta rama, resuelve los conflictos conservando la intención de ambos lados, comprueba que funcione y súbelo.`) }, ic('sparkle'), 'Resolver conflictos') : null,
+        h('div', { class: 'grow' }),
+        mergeBtn,
+        p.methods.length > 1 ? ib('chevD', 'Otras formas de fusionar', (e) => { if (!mergeBtn.disabled) popMenu(e.currentTarget, p.methods.map((m) => ({ label: METHOD[m], check: m === p.method, run: () => doMerge(m) })), { align: 'right' }); }) : null),
+      w ? fold('showAuto', w.auto_fix || w.auto_merge
+        ? `Automático: ${[w.auto_fix ? 'arreglar' : null, w.auto_merge ? 'fusionar' : null].filter(Boolean).join(' y ')}${w.note ? ` · ${w.note}` : ''}`
+        : w.note ? `Automático desactivado · ${w.note}` : 'Automático: desactivado', w.auto_fix || w.auto_merge ? 'var(--accent)' : w.note ? 'var(--warn)' : 'var(--weak)', [toggleRow('Arreglar solo', w.auto_fix, (v) => set({ auto_fix: v }), 'Si falla una prueba o alguien con permisos en el repositorio comenta, el agente lo corrige y sube. Gasta uso; se detiene tras 5 intentos'),
+        p.canMerge ? toggleRow('Fusionar solo', w.auto_merge, (v) => set({ auto_merge: v }), 'Cuando pasen las pruebas, no queden comentarios ni trabajo sin subir') : null,
+        h('div', { class: 'help' }, 'Sigue activo aunque cierres la sesión.')].filter(Boolean)) : null,
+    ] : p.state === 'merged' && s.opts.worktree ? h('div', { class: 'help' }, 'Ya puedes eliminar el worktree si no lo necesitas.') : null);
+}
+
+// ---- preparación de worktrees
+
+/** Qué copiar y qué ejecutar al crear un worktree de este repositorio. */
+async function setupModal(cwd, onSaved) {
+  const c = await act('setup_get', { cwd });
+  if (!c) return;
+  const copyInp = h('textarea', { class: 'inp mono', rows: 4, placeholder: c.include ? 'Vacío: se usa el .worktreeinclude del repositorio' : 'Vacío: no se copia nada' });
+  copyInp.value = c.copy ?? (c.include ? '' : c.defaultCopy);
+  const cmdInp = h('input', { class: 'inp mono', placeholder: c.suggested || 'npm ci', value: c.setup });
+  const m = modal({
+    title: 'Preparar los worktrees', width: 560,
+    body: h('div', { class: 'vstack' },
+      h('div', { class: 'help' }, `Para cada worktree nuevo de ${shortPath(c.repo)}. Se guarda solo en este equipo.`),
+      h('div', { class: 'field' }, h('label', null, 'Archivos ignorados por git que se copian'), copyInp,
+        h('div', { class: 'help' }, 'Un patrón por línea, como en .gitignore.')),
+      h('div', { class: 'field' }, h('label', null, 'Comando al crearlo'), cmdInp,
+        c.suggested && !c.setup ? h('div', { class: 'hstack' }, h('button', { class: 'chip', type: 'button', onclick: () => { cmdInp.value = c.suggested; } }, `Usar «${c.suggested}»`)) : null,
+        h('div', { class: 'help' }, 'Se ejecuta en segundo plano con bash. $ORQUESTA_REPO es la carpeta original.'))),
+    foot: footer('Guardar', async () => {
+      const t = copyInp.value.trim();
+      const copy = c.include ? t || null : t === c.defaultCopy.trim() ? null : t;
+      if (await act('setup_save', { cwd, copy, setup: cmdInp.value }, 'Guardado')) { m.close(); onSaved?.(); }
+    }, { onCancel: () => m.close() }),
+  });
+}
+
+async function setupLog(s) {
+  const t = await act('setup_log', { sid: s.id });
+  if (t === undefined) return;
+  const pre = h('pre', { class: 'setup-log selectable' }, typeof t === 'string' ? t : 'No hay registro.');
+  modal({ title: 'Preparación del worktree', width: 760, body: pre });
+  pre.scrollTop = pre.scrollHeight;
+}
+
+function setupLine(s) {
+  const o = s.opts, st = s.setup;
+  if (!o.worktree) return null;
+  const text = { running: 'Preparando (copia y comando)…', ok: 'Preparado', error: st?.code == null ? 'La preparación se interrumpió' : `La preparación falló (código ${st.code})` }[st?.status];
+  return h('div', { class: 'hstack setup-line' },
+    h('span', { class: 'help' + (st?.status === 'error' ? ' warn' : '') }, `Worktree aislado de ${shortPath(o.repo)}${text ? ` · ${text}` : ''}`),
+    st ? h('button', { class: 'linkbtn', type: 'button', onclick: () => setupLog(s) }, 'Registro') : null,
+    st?.status === 'error' ? h('button', { class: 'linkbtn', type: 'button', onclick: () => act('setup_run', { sid: s.id }) }, 'Repetir') : null,
+    h('button', { class: 'linkbtn', type: 'button', onclick: () => setupModal(o.repo, () => { if (st?.status !== 'running') confirmModal('Preparar este worktree', 'La configuración se aplica a los worktrees nuevos. ¿Ejecutarla ahora también en este?', 'Ejecutar', () => act('setup_run', { sid: s.id })); }) }, 'Configurar'));
 }
 
 async function renderGitPanel(file) {
@@ -2493,50 +2871,61 @@ async function renderGitPanel(file) {
   if (!panel) return;
   const o = s.opts;
   const g = S.git[o.cwd];
-  const head = null;
-  if (!g) { fill(panel, head, h('div', { class: 'empty' }, 'Leyendo el repositorio…')); return; }
+  if (!g) { fill(panel, h('div', { class: 'empty' }, 'Leyendo el repositorio…')); return; }
   if (!g.isRepo) {
-    fill(panel, head, h('div', { class: 'gp-body' }, h('div', { class: 'help' }, 'Esta carpeta no es un repositorio git.'),
+    fill(panel, h('div', { class: 'gp-body' }, h('div', { class: 'help' }, 'Esta carpeta no es un repositorio git.'),
       h('button', { class: 'btn small', onclick: () => sendText('Inicializa un repositorio git en esta carpeta con un .gitignore adecuado y haz el primer commit.') }, 'Pedir al agente que lo inicialice')));
     return;
   }
-  const sel = file ?? panel._file ?? null;
+  const sel = file === undefined ? panel._file ?? null : file;
   panel._file = sel;
+  // sin nada pendiente de commit, se muestra lo que ya tiene la rama
+  const held = notesOf(s.id).length || panel._diff?.box.querySelector('.dnote.editing') ? panel._scope : null; // no cambiar de vista a mitad de los comentarios
+  const scope = panel._scope = g.base ? S.gitScope[s.id] || held || (g.files.length ? 'work' : 'branch') : 'work';
+  const list = scope === 'branch' ? g.base.files : g.files;
+  const pick = (k) => { S.gitScope[s.id] = k; renderGitPanel(null); };
   const info = h('div', { class: 'gp-info' },
-    h('div', { class: 'hstack' }, h('span', { class: 'branch-name' }, g.branch), h('div', { class: 'grow' }), ib('refresh', 'Actualizar', () => refreshGit()),
+    h('div', { class: 'hstack' }, h('span', { class: 'branch-name' }, g.branch), h('div', { class: 'grow' }), ib('refresh', 'Actualizar', () => { refreshGit(); if (S.pr[s.id]?.pr) loadPr(s.id, true); }),
       g.upstream ? h('span', { class: 'help' }, `↑${g.ahead} ↓${g.behind} · ${g.upstream}`) : h('span', { class: 'help' }, g.remote ? 'sin subir' : 'sin remoto')),
-    o.worktree ? h('div', { class: 'help' }, `Worktree aislado de ${shortPath(o.repo)}`) : null);
+    setupLine(s),
+    g.base ? h('div', { class: 'seg-mini gp-scope' },
+      h('button', { class: 'seg-btn' + (scope === 'work' ? ' on' : ''), type: 'button', onclick: () => pick('work') }, `Sin commit (${g.files.length})`),
+      h('button', { class: 'seg-btn' + (scope === 'branch' ? ' on' : ''), type: 'button', tip: `Todo lo que cambia respecto a ${g.base.name}, con y sin commit`, onclick: () => pick('branch') }, `Desde ${g.base.name} (${plural(g.base.commits, 'commit')})`)) : null);
+  const pending = {};
+  for (const x of notesOf(s.id)) pending[x.path] = (pending[x.path] || 0) + 1;
   const files = h('div', { class: 'gp-files' },
-    h('div', { class: 'gp-file' + (sel == null ? ' on' : ''), onclick: () => renderGitPanel(null) }, h('span', { class: 'gs', style: 'color:var(--weak)' }, '∗'), h('span', { class: 'ellipsis' }, `Todos (${g.files.length})`)),
-    g.files.map((f) => {
+    h('div', { class: 'gp-file' + (sel == null ? ' on' : ''), onclick: () => renderGitPanel(null) }, h('span', { class: 'gs', style: 'color:var(--weak)' }, '∗'), h('span', { class: 'ellipsis' }, `Todos (${list.length})`)),
+    list.map((f) => {
       const [code, color] = GIT_ST[f.status] || ['?', 'var(--weak)'];
       const name = f.path.split('/').pop();
       const dir = f.path.slice(0, f.path.length - name.length);
       return h('div', { class: 'gp-file' + (sel === f.path ? ' on' : ''), tip: f.path, onclick: () => renderGitPanel(f.path) },
         h('span', { class: 'gs', style: `color:${color}` }, code),
         h('span', { class: 'ellipsis' }, name, dir ? h('span', { class: 'gdir' }, ' ' + dir) : null),
-        h('span', { class: 'gnum' }, f.add > 0 ? h('span', { class: 'gadd' }, `+${f.add}`) : null, f.del > 0 ? h('span', { class: 'gdel' }, ` −${f.del}`) : null));
+        h('span', { class: 'gnum' }, pending[f.path] ? h('span', { class: 'gnote' }, ic('message'), pending[f.path]) : null, f.add > 0 ? h('span', { class: 'gadd' }, `+${f.add}`) : null, f.del > 0 ? h('span', { class: 'gdel' }, ` −${f.del}`) : null));
     }));
-  const diffBox = h('div', { class: 'gp-diff' }, h('div', { class: 'empty' }, 'Cargando diff…'));
-  const msg = h('textarea', { class: 'inp', rows: 2, placeholder: 'Mensaje del commit' });
+  const msg = h('textarea', { class: 'inp', rows: 2, placeholder: 'Mensaje del commit', oninput: () => { S.gitMsg[s.id] = msg.value; } });
+  msg.value = S.gitMsg[s.id] || '';
+  const setMsg = (v) => { msg.value = v; S.gitMsg[s.id] = v; };
   const busyBtn = (b, fn) => async () => { b.disabled = true; try { await fn(); } finally { b.disabled = false; } };
   const commitBtn = h('button', { class: 'btn small primary', type: 'button' }, 'Commit');
   commitBtn.onclick = busyBtn(commitBtn, async () => {
     const r = await act('git_commit', { cwd: o.cwd, message: msg.value });
-    if (r) { toast(`Commit: ${r}`); msg.value = ''; refreshGit(); }
+    if (r) { toast(`Commit: ${r}`); setMsg(''); refreshGit(); }
   });
   const pushBtn = h('button', { class: 'btn small', type: 'button', disabled: !g.remote }, ic('arrowUp'), 'Push');
-  pushBtn.onclick = busyBtn(pushBtn, async () => { if (await act('git_push', { cwd: o.cwd }, 'Rama subida')) refreshGit(); });
-  const prBtn = h('button', { class: 'btn small', type: 'button', disabled: !g.remote || !g.hasGh, tip: g.hasGh ? 'Sube la rama y crea un pull request con gh' : 'Necesita el CLI gh' }, 'Crear PR');
+  pushBtn.onclick = busyBtn(pushBtn, async () => { if (await act('git_push', { cwd: o.cwd }, 'Rama subida')) { refreshGit(); if (S.pr[s.id]?.pr) loadPr(s.id, true); } });
+  const prBtn = h('button', { class: 'btn small', type: 'button', disabled: !g.remote || !g.hasGh, tip: g.hasGh ? 'Sube la rama, crea un pull request con gh y lo sigue aquí' : 'Necesita el CLI gh' }, 'Crear PR');
   prBtn.onclick = busyBtn(prBtn, async () => {
-    const url = await act('git_pr', { cwd: o.cwd, title: msg.value.split('\n')[0] || '', body: msg.value.split('\n').slice(1).join('\n') });
-    if (url) { toast('PR creado: ' + url); window.open(url, '_blank'); refreshGit(); }
+    const url = await act('git_pr', { sid: s.id, cwd: o.cwd, title: msg.value.split('\n')[0] || '', body: msg.value.split('\n').slice(1).join('\n') });
+    if (url) { toast('PR creado: ' + url); setMsg(''); refreshGit(); loadPr(s.id, true); }
   });
+  const reviewBtn = h('button', { class: 'btn small', type: 'button', disabled: !list.length || !!S.reviews[s.id], tip: 'Otra instancia de Claude, que solo puede leer, busca errores en estos cambios y deja comentarios en el diff. Gasta uso de la cuenta', onclick: () => startReview(s.id, scope) }, ic('eye'), 'Revisar');
   const actions = h('div', { class: 'gp-actions' },
     msg,
     h('div', { class: 'hstack' }, commitBtn,
       h('button', { class: 'btn small ghost', type: 'button', tip: 'El agente revisa los cambios y hace commit con un mensaje descriptivo', onclick: () => sendText('Revisa los cambios sin commit (git status/diff) y haz un commit con un mensaje descriptivo y conciso.') }, ic('sparkle'), 'Que lo haga el agente'),
-      h('div', { class: 'grow' }), pushBtn, prBtn),
+      h('div', { class: 'grow' }), reviewBtn, pushBtn, prBtn),
     o.worktree ? h('div', { class: 'hstack wt-actions' },
       h('button', { class: 'btn small', type: 'button', tip: `Fusiona «${o.branch}» en la rama actual de ${shortPath(o.repo)}`, onclick: async () => {
         const r = await act('worktree_merge', { sid: s.id });
@@ -2545,12 +2934,36 @@ async function renderGitPanel(file) {
       h('button', { class: 'btn small danger', type: 'button', onclick: () => confirmModal('Eliminar worktree', `Se cierra la sesión y se borra la carpeta ${o.worktree}. La rama «${o.branch}» se conserva si tiene trabajo sin fusionar.`, 'Eliminar', async () => {
         if (await act('worktree_remove', { sid: s.id }, 'Worktree eliminado')) { S.current = null; renderMain(); scheduleSide(); }
       }) }, 'Eliminar worktree')) : null);
-  fill(panel, head, info, files, diffBox, actions);
+  // el panel se repinta con cada herramienta del agente: el diff solo cambia si su texto cambió, y nunca
+  // mientras se escribe un comentario
+  const key = `${s.id}|${scope}|${sel ?? ''}`;
+  const old = panel._diff?.key === key ? panel._diff : null;
+  const focus = document.activeElement, [top, left] = [old?.box.scrollTop, old?.box.scrollLeft];
+  const inMsg = panel._msg === focus ? [focus.selectionStart, focus.selectionEnd] : null;
+  const cur = panel._diff = old || { key, box: h('div', { class: 'gp-diff' }, h('div', { class: 'empty' }, 'Cargando diff…')) };
+  const prBox = h('div', { class: 'gp-pr', hidden: true });
+  const notes = h('div', { class: 'gp-notes', hidden: true });
+  Object.assign(panel, { _pr: prBox, _notes: notes, _prBtn: prBtn, _msg: msg });
+  fill(panel, info, prBox, files, cur.box, notes, actions);
+  if (old) { cur.box.scrollTop = top; cur.box.scrollLeft = left; if (cur.box.contains(focus)) focus.focus({ preventScroll: true }); }
+  if (inMsg) { msg.focus({ preventScroll: true }); msg.setSelectionRange(...inMsg); }
+  renderPr(s.id);
+  renderNoteBar(s.id);
+  if (g.remote && g.hasGh && now() - (S.pr[s.id]?.at || 0) > 60) loadPr(s.id);
   try {
-    const d = await rpc('git_diff', { cwd: o.cwd, path: sel });
-    fill(diffBox, diffView(d));
+    const d = await rpc('git_diff', { cwd: o.cwd, path: sel, scope });
+    if (panel._diff !== cur || cur.box.querySelector('.dnote.editing')) return;
+    if (cur.text === d) { const v = cur.box.querySelector('.diff'); if (v) paintNotes(v, s.id, sel); return; }
+    cur.text = d;
+    const [y, x] = [cur.box.scrollTop, cur.box.scrollLeft];
+    const v = diffView(d, s.id, sel);
+    v._sel = sel;
+    fill(cur.box, v);
+    cur.box.scrollTop = y;
+    cur.box.scrollLeft = x;
   } catch (e) {
-    fill(diffBox, h('div', { class: 'empty' }, e.message));
+    cur.text = null;
+    fill(cur.box, h('div', { class: 'empty' }, e.message));
   }
 }
 
@@ -2909,6 +3322,230 @@ function setupComposer(sid) {
   });
   renderThumbs();
   requestAnimationFrame(autosize);
+}
+
+// ---------------------------------------------------------------- dictado por voz
+// El micrófono se transcribe en este equipo (whisper.cpp, en el núcleo). El texto aparece mientras hablas: se vuelve a
+// transcribir el tramo en curso cada segundo y, en una pausa, el tramo se da por definitivo y empieza otro.
+
+const VOICE_LANGS = [['auto', 'Detectar el idioma'], ['es', 'Español'], ['en', 'Inglés'], ['pt', 'Portugués'], ['fr', 'Francés'], ['de', 'Alemán'], ['it', 'Italiano']];
+
+function micButton(ta, { sid = null, send = null } = {}) {
+  ta._dictate = () => (S.dict ? S.dict.finish() : dictate(ta, { sid, send }));
+  const b = ib('mic', 'Dictar (Ctrl+M; mantenlo pulsado para hablar y soltar). Clic derecho: micrófono e idioma', () => ta._dictate(), 'sm mic');
+  b.addEventListener('contextmenu', async (e) => {
+    e.preventDefault();
+    const devs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audioinput' && d.deviceId !== 'default' && d.deviceId !== 'communications' && d.label);
+    const mic = store.get('mic', null), lang = store.get('voiceLang', 'auto');
+    popMenu(b, [
+      { head: 'Micrófono' },
+      { label: 'El del sistema', check: !mic, run: () => store.set('mic', null) },
+      ...devs.map((d) => ({ label: d.label, check: mic === d.deviceId, run: () => store.set('mic', d.deviceId) })),
+      { head: 'Idioma' },
+      ...VOICE_LANGS.map(([k, l]) => ({ label: l, check: lang === k, run: () => store.set('voiceLang', k) })),
+    ], { align: 'right' });
+  });
+  return b;
+}
+
+/** Bloques de audio (16 kHz, mono) → WAV en base64. */
+function wavBase64(chunks) {
+  const n = chunks.reduce((a, c) => a + c.length, 0);
+  const v = new DataView(new ArrayBuffer(44 + n * 2));
+  const str = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVEfmt '); v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 16000, true); v.setUint32(28, 32000, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, n * 2, true);
+  let o = 44;
+  for (const c of chunks) for (const x of c) { v.setInt16(o, Math.max(-1, Math.min(1, x)) * 32767, true); o += 2; }
+  const b = new Uint8Array(v.buffer);
+  let s = '';
+  for (let i = 0; i < b.length; i += 32768) s += String.fromCharCode(...b.subarray(i, i + 32768));
+  return btoa(s);
+}
+
+async function dictate(ta, { sid, send }) {
+  if (S.dict || S.dictStarting) return;
+  S.dictStarting = true;
+  let stream, ctx;
+  try {
+    const st = await rpc('voice_status');
+    if (!st.program || !st.model) { voiceModal(st); return; }
+    const mic = store.get('mic', null);
+    const audio = { channelCount: 1, noiseSuppression: true, autoGainControl: true, echoCancellation: false };
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: mic ? { ...audio, deviceId: { exact: mic } } : audio });
+    } catch (e) {
+      if (!mic) throw e;
+      stream = await navigator.mediaDevices.getUserMedia({ audio }); // el elegido está desconectado
+      toast('El micrófono elegido no está; uso el del sistema', 'warn');
+    }
+    ctx = new AudioContext({ sampleRate: 16000 });
+    await ctx.audioWorklet.addModule('/rec.js');
+  } catch (e) {
+    stream?.getTracks().forEach((t) => t.stop());
+    ctx?.close();
+    toast(e.name === 'NotFoundError' ? 'No encuentro ningún micrófono' : e.name === 'NotAllowedError' ? 'No hay permiso para usar el micrófono' : `Dictado: ${e.message}`, 'err');
+    return;
+  } finally {
+    S.dictStarting = false;
+  }
+  if (!ta.isConnected) { stream.getTracks().forEach((t) => t.stop()); ctx.close(); return; }
+
+  const orig = ta.value, [a, b] = [ta.selectionStart, ta.selectionEnd];
+  const before = orig.slice(0, a), after = orig.slice(b);
+  const lang = store.get('voiceLang', 'auto');
+  let done = '', seg = [], spoke = false, quiet = 0, fresh = 0, floor = 0.003, peak = 0, total = 0;
+  let busy = null, ending = false, over = false, failed = null;
+  const levels = [];
+  const put = (text) => {
+    const l = text && before && !/\s$/.test(before) ? ' ' : '', r = text && after && !/^\s/.test(after) ? ' ' : '';
+    const v = text ? before + l + text + r + after : orig;
+    if (ta.isConnected) {
+      ta.value = v;
+      const at = text ? before.length + l.length + text.length : a;
+      ta.setSelectionRange(at, text ? at : b);
+      ta.dispatchEvent(new Event('input'));
+      if (!after) ta.scrollTop = ta.scrollHeight;
+    } else if (sid) { // cambió de sesión a medio dictado: queda en su borrador
+      S.drafts[sid] = v;
+      S.panes.forEach((p, i) => { if (p.sid === sid && p.view) withPane(i, () => { p.view.ta.value = v; p.view.autosize?.(); renderComposerState(); }); });
+    }
+  };
+  const join = (x, y) => (x && y ? `${x} ${y}` : x || y);
+  const hear = async (chunks) => {
+    const wav = wavBase64(chunks);
+    try { return await rpc('voice', { wav, lang }); } catch { return rpc('voice', { wav, lang }); } // un segundo intento: no perder lo dicho
+  };
+  /** Transcribe el tramo; `last` lo da por definitivo. Siempre de uno en uno. */
+  const run = (last) => {
+    const chunks = seg;
+    if (last) { seg = []; spoke = false; quiet = 0; } else seg = seg.slice();
+    fresh = 0;
+    const p = (busy || Promise.resolve()).then(() => hear(chunks)).then((t) => {
+      if (over === 'cancel') return;
+      if (last) done = join(done, t);
+      put(last ? done : join(done, t));
+    }).catch((e) => { failed = e; }).finally(() => { if (busy === p) busy = null; });
+    busy = p;
+    return p;
+  };
+
+  const cv = h('canvas', { class: 'dict-wave' }), time = h('span', { class: 'dict-time' }, '0:00');
+  const note = h('span', { class: 'help ellipsis' }, 'Habla: se está preparando, no se pierde nada');
+  const bar = h('div', { class: 'dict-bar' },
+    ib('x', 'Cancelar (Esc)', () => d.cancel(), 'sm'), cv, note, time,
+    h('button', { class: 'send', type: 'button', tip: send ? 'Terminar (Enter: terminar y enviar)' : 'Terminar (Enter)', onclick: () => d.finish() }, ic('check')));
+  const draw = () => {
+    const [w, hh] = [cv.clientWidth, cv.clientHeight], k = devicePixelRatio;
+    if (cv.width !== w * k) { cv.width = w * k; cv.height = hh * k; }
+    const g = cv.getContext('2d');
+    g.clearRect(0, 0, cv.width, cv.height);
+    g.fillStyle = getComputedStyle(cv).color;
+    const n = Math.floor(w / 4), last = levels.slice(-n);
+    last.forEach((x, i) => {
+      const y = Math.max(2, Math.min(1, x * 7) * hh);
+      g.fillRect((n - last.length + i) * 4 * k, ((hh - y) / 2) * k, 2 * k, y * k);
+    });
+  };
+
+  const src = ctx.createMediaStreamSource(stream), node = new AudioWorkletNode(ctx, 'rec');
+  src.connect(node);
+  node.port.onmessage = ({ data }) => {
+    if (over) return;
+    if (!ta.isConnected) { d.finish(); return; }
+    let sum = 0;
+    for (const x of data) sum += x * x;
+    const rms = Math.sqrt(sum / data.length);
+    floor = rms < floor ? rms * 0.3 + floor * 0.7 : floor * 0.995 + rms * 0.005; // ruido de fondo
+    const voice = rms > Math.max(0.004, floor * 2);
+    peak = Math.max(peak, rms);
+    total++;
+    levels.push(rms);
+    if (levels.length > 600) levels.splice(0, 300);
+    if (voice) { spoke = true; quiet = 0; } else quiet++;
+    seg.push(data);
+    if (!spoke && seg.length > 5) seg.shift(); // antes de hablar solo se guarda medio segundo
+    if (spoke) fresh++;
+    draw();
+    time.textContent = `${Math.floor(total / 600)}:${String(Math.floor(total / 10) % 60).padStart(2, '0')}`;
+    if (total === 40 && peak < 0.002) { note.textContent = 'No llega sonido: elige otro micrófono con clic derecho en el botón'; note.classList.add('warn'); }
+    if (failed && !busy) { d.finish(); return; }
+    if (spoke && ((quiet >= 7 && seg.length >= 100) || seg.length >= 600)) run(true);
+    else if (spoke && fresh >= 10 && !busy) run(false);
+    if (total >= 6000) { toast('El dictado se detuvo a los 10 minutos', 'warn'); d.finish(); }
+  };
+  stream.getAudioTracks()[0].onended = () => d.finish(); // se desconectó el micrófono
+
+  const box = ta.parentElement;
+  const close = () => {
+    stream.getTracks().forEach((t) => { t.onended = null; t.stop(); });
+    ctx.close();
+  };
+  const end = () => {
+    bar.remove();
+    box.classList.remove('dictating');
+    ta.readOnly = false;
+    if (S.dict === d) S.dict = null;
+    if (ta.isConnected) ta.focus();
+  };
+  const d = S.dict = {
+    ta, bar,
+    cancel: () => {
+      if (over === 'cancel') return;
+      over = 'cancel';
+      close();
+      put('');
+      end();
+    },
+    finish: async (andSend = false) => {
+      if (over || ending) return;
+      ending = true;
+      await new Promise((r) => setTimeout(r, 300)); // que no se corte la última palabra
+      if (over) return;
+      over = 'finish';
+      close();
+      bar.classList.add('wait');
+      note.classList.remove('warn');
+      note.textContent = 'Terminando…';
+      if (spoke || peak > 0.002) run(true);
+      while (busy) await busy;
+      if (over === 'cancel') return;
+      end();
+      if (failed) toast(`Dictado: ${failed.message}`, 'err');
+      else if (!done) toast('No se oyó nada', 'warn');
+      else if (andSend && send && ta.isConnected) send();
+    },
+  };
+  ta.readOnly = true;
+  box.classList.add('dictating');
+  ta.after(bar);
+  ta.focus();
+  rpc('voice_start').then(() => { if (!over && !note.classList.contains('warn')) note.textContent = send ? 'Enter envía · Esc cancela' : 'Esc cancela'; }).catch((e) => { failed = e; });
+}
+
+/** Primer uso: qué falta y botón para descargarlo. */
+function voiceModal(st) {
+  const body = h('div', { class: 'vstack' });
+  let frac = st.downloading ? 0 : null, err = null;
+  const mb = Math.round(st.size / 1e6);
+  const render = () => fill(body,
+    h('div', null, 'El dictado se transcribe en este computador: tu voz no sale de aquí y no gasta uso de ninguna cuenta.'),
+    st.program ? null : h('div', { class: 'field' }, h('label', null, '1. Instala whisper.cpp'),
+      st.install ? h('div', { class: 'hstack' }, h('code', { class: 'selectable' }, st.install), h('button', { class: 'btn small', type: 'button', onclick: () => copy(st.install) }, ic('copy'), 'Copiar'))
+        : h('div', { class: 'help' }, 'Necesitas el comando whisper-server (proyecto whisper.cpp) en el PATH.')),
+    st.model ? null : h('div', { class: 'field' }, h('label', null, `${st.program ? '' : '2. '}Descarga el modelo (${mb} MB)`),
+      frac == null ? h('div', { class: 'hstack' }, h('button', { class: 'btn small primary', type: 'button', onclick: async () => { err = null; frac = 0; render(); await act('voice_download'); } }, ic('download'), 'Descargar'))
+        : h('div', { class: 'help' }, `Descargando… ${Math.round(frac * 100)} %`),
+      err ? h('div', { class: 'help warn' }, err) : null),
+    st.program && st.model ? h('div', null, 'Todo listo. Pulsa el micrófono o Ctrl+M y habla.') : null);
+  S.voiceEvent = async (m) => {
+    if (m.progress != null) frac = m.progress;
+    else { frac = null; err = m.error; st = { ...st, ...(await rpc('voice_status')) }; }
+    render();
+  };
+  render();
+  modal({ title: 'Dictado por voz', body, onClose: () => { S.voiceEvent = null; } });
 }
 
 // ---------------------------------------------------------------- imágenes adjuntas
@@ -3881,7 +4518,7 @@ function providersModal() {
   const render = () => {
     const models = S.ocModels;
     const free = models.filter((x) => x.endsWith('-free') || x.startsWith('opencode/')).length;
-    const local = models.filter((x) => x.startsWith('ollama/'));
+    const local = models.filter(isLocal);
     fill(body, 
       h('div', { class: 'help' }, 'Se abre una terminal con el inicio de sesión de opencode para ese proveedor (cuenta o API key). Al terminar, pulsa «Volver a leer modelos».'),
       h('div', null, PROVIDERS.map(([id, name, desc]) => {
@@ -3892,11 +4529,11 @@ function providersModal() {
       })),
       h('div', { class: 'lbl2' }, 'Sin cuenta'),
       h('div', { class: 'help' }, `Modelos gratis de OpenCode Zen: ${free} disponibles (opencode/…-free).`),
-      h('div', { class: 'hstack' }, h('span', { class: 'help' }, `Locales (Ollama): ${local.length ? local.join(', ') : 'ninguno'}`),
-        h('button', { class: 'btn small', tip: 'Agrega a opencode todos los modelos instalados en Ollama', onclick: async () => {
+      h('div', { class: 'hstack' }, h('span', { class: 'help' }, `En este equipo: ${local.length ? local.join(', ') : 'ninguno'}`),
+        h('button', { class: 'btn small', tip: 'Agrega a opencode los modelos de Ollama y los de un servidor de llama.cpp en marcha', onclick: async () => {
           const n = await act('ollama', {});
-          if (n !== undefined) { toast(`${n} modelos de Ollama en opencode`); loadHistory(true, 0); }
-        } }, 'Detectar modelos de Ollama')),
+          if (n !== undefined) { toast(`${plural(n, 'modelo local', 'modelos locales')} en opencode`); loadHistory(true, 0); }
+        } }, 'Detectar modelos locales')),
     );
   };
   render();
@@ -4027,11 +4664,11 @@ function newSessionModal(accountId, cwd) {
     if (a?.auth === 'codex') {
       parts.push(h('div', { class: 'help' }, 'Codex usa el modelo y el modo de su configuración; podrás cambiarlos desde la barra de la sesión una vez abierta.'));
     } else if (a?.auth === 'opencode') {
-      const list = [['', 'Por defecto de opencode'], ...S.ocModels.map((x) => [x, x, x.endsWith('-free') ? 'gratis' : x.startsWith('ollama/') ? 'local' : ''])];
+      const list = [['', 'Por defecto de opencode'], ...S.ocModels.map((x) => [x, x, x.endsWith('-free') ? 'gratis' : isLocal(x) ? 'local' : ''])];
       parts.push(h('div', { class: 'grid2' },
         h('div', { class: 'field' }, h('label', null, 'Modelo'), selectBtn(list, f.model, (v) => { f.model = v; renderOpts(); }, 'sparkle')),
         h('div', { class: 'field' }, h('label', null, 'Modo'), dropdown([['build', 'Build (ejecuta)'], ['plan', 'Plan (solo planifica)']], f.mode, (v) => { f.mode = v; renderOpts(); }, { icon: 'shield' }))));
-      parts.push(h('div', { class: 'help' }, 'Modelos gratis (opencode/*-free), locales (ollama/…) y los de proveedores conectados con el enchufe.'));
+      parts.push(h('div', { class: 'help' }, 'Modelos gratis (opencode/*-free), locales (ollama/…, llamacpp/…) y los de proveedores conectados con el enchufe.'));
     } else {
       parts.push(h('div', { class: 'grid2' },
         h('div', { class: 'field' }, h('label', null, 'Modelo'), dropdown(MODELS, f.model, (v) => { f.model = v; renderOpts(); }, { icon: 'sparkle' })),
@@ -4043,7 +4680,9 @@ function newSessionModal(accountId, cwd) {
       toggleRow('Permitir sudo', f.sudo, (v) => { f.sudo = v; renderOpts(); }, S.sudo ? 'sudo ya está desbloqueado' : 'Te pedirá la contraseña cuando haga falta'),
       toggleRow('Jefe', f.boss, (v) => { f.boss = v; renderOpts(); }, 'Puede crear y dirigir sesiones en otras cuentas'),
       f.listing?.git || f.listing?.inRepo
-        ? toggleRow('Aislar en un worktree', f.worktree, (v) => { f.worktree = v; renderOpts(); }, 'Rama y carpeta propias: no choca con otras sesiones en el mismo repo')
+        ? h('div', null,
+          toggleRow('Aislar en un worktree', f.worktree, (v) => { f.worktree = v; renderOpts(); }, 'Rama y carpeta propias: no choca con otras sesiones en el mismo repo'),
+          f.worktree ? h('div', { class: 'ns-prep' }, h('button', { class: 'linkbtn', type: 'button', onclick: () => setupModal(f.cwd) }, 'Preparar: copiar .env, instalar dependencias…')) : null)
         : null);
     fill(optsBox, ...parts);
   };
@@ -4072,7 +4711,7 @@ function newSessionModal(accountId, cwd) {
   const body = h('div', { class: 'ns' },
     h('div', { class: 'field full' }, h('label', null, 'Cuenta'), accBox),
     h('div', { class: 'ns-col' },
-      h('div', { class: 'field ns-grow' }, h('label', null, 'Instrucción'), promptInp),
+      h('div', { class: 'field ns-grow ns-prompt' }, h('label', null, 'Instrucción'), promptInp, micButton(promptInp)),
       h('div', { class: 'field' }, h('label', null, 'Nombre'), nameInp)),
     h('div', { class: 'ns-col' },
       h('div', { class: 'field ns-grow' }, h('label', null, 'Carpeta o repositorio'),
@@ -4153,6 +4792,15 @@ document.addEventListener('keydown', (e) => {
   if (e.ctrlKey && !e.shiftKey && !e.altKey) {
     const k = e.key.toLowerCase();
     if (k === 't') { e.preventDefault(); if (S.current) toggleTerm(); return; }
+    if (k === 'm' && !inTerm) {
+      e.preventDefault();
+      if (e.repeat) return;
+      const t = S.dict?.ta || (document.activeElement?._dictate ? document.activeElement : modals.length ? null : S.view?.ta);
+      if (!t) return;
+      if (!S.dict) S.dictKey = performance.now();
+      t._dictate();
+      return;
+    }
     if (inTerm) return; // el resto de atajos con Ctrl son de la shell (Ctrl+D, Ctrl+P, Ctrl+K…)
     if (k === 'd') { e.preventDefault(); toggleSplit(); }
     else if (k === 'n') { e.preventDefault(); if (!modals.length) newSessionModal(); }
@@ -4171,6 +4819,20 @@ document.addEventListener('keydown', (e) => {
     }
   }
 });
+
+// Ctrl+M mantenido: dicta mientras se pulsa. Una pulsación corta lo deja encendido.
+document.addEventListener('keyup', (e) => {
+  if (!S.dictKey || !(e.key.toLowerCase() === 'm' || e.key === 'Control')) return;
+  const held = performance.now() - S.dictKey > 700;
+  S.dictKey = 0;
+  if (held) S.dict?.finish();
+});
+document.addEventListener('keydown', (e) => {
+  const d = S.dict;
+  if (!d || pop || !(e.target === d.ta || e.target === document.body || d.bar.contains(e.target))) return;
+  if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); d.cancel(); }
+  else if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey) { e.preventDefault(); e.stopPropagation(); d.finish(true); }
+}, true);
 
 // Pegar una imagen con el foco fuera del compositor (p. ej. tras hacer clic en el chat): va al mensaje.
 document.addEventListener('paste', (e) => {

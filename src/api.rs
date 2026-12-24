@@ -875,7 +875,7 @@ async fn sudo(State(api): S, Path(what): Path<String>, Body(b): Body) -> R {
 /// el PC, gestionan cuentas o permiten definir comandos (servidores MCP).
 const RPC: &[&str] = &[
     "accounts", "refresh_usage", "usage_history", "search", "files", "read_file", "ls", "mkdir", "favorite", "git_status", "git_diff",
-    "git_commit", "git_push", "git_pr", "worktree_merge", "worktree_remove", "ckpt_list", "ckpt_restore", "branch_preview", "prompts_save", "schedule_save",
+    "git_commit", "git_push", "git_pr", "pr_status", "pr_set", "pr_fix", "pr_merge", "review", "setup_log", "worktree_merge", "worktree_remove", "ckpt_list", "ckpt_restore", "branch_preview", "prompts_save", "schedule_save",
     "schedule_delete", "schedule_run", "inbox_state", "inbox_start", "inbox_send", "inbox_discard", "diag", "diag_last",
 ];
 
@@ -929,7 +929,7 @@ fn once(key: Option<&str>, f: impl FnOnce() -> Result<Value>) -> std::result::Re
 
 // ---------------------------------------------------------------- eventos (SSE)
 
-const GLOBAL: &[&str] = &["session", "notice", "closed", "history", "accounts", "usage", "sudo", "sudo_needed", "schedules", "branches", "outbox", "diag"];
+const GLOBAL: &[&str] = &["session", "notice", "closed", "history", "accounts", "usage", "sudo", "sudo_needed", "schedules", "branches", "outbox", "diag", "pr"];
 
 async fn events_all(State(api): S, Query(q): Query<HashMap<String, String>>, headers: HeaderMap) -> Response {
     stream(api.app, None, &q, &headers)

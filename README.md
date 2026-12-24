@@ -54,7 +54,7 @@ aprobados con un clic y conversaciones que siguen con otra cuenta cuando una se 
   (`claude setup-token`, dura un año).
 - **Barras de uso por cuenta**: lo que llevas gastado de la ventana de 5 h y de la semana, cuándo se reinicia cada una y
   cuántas sesiones tiene activas. Un gráfico de 7 días muestra cómo ha ido evolucionando.
-- **OpenCode**: sus modelos gratis, los modelos locales de Ollama (un botón detecta los que tengas instalados) y los
+- **OpenCode**: sus modelos gratis, los modelos locales de Ollama y llama.cpp (un botón detecta los que tengas) y los
   proveedores que conectes: ChatGPT/OpenAI, DeepSeek, OpenRouter, Groq, Gemini, Mistral y xAI.
 - **ChatGPT · Codex**: cuentas de Codex con su propio inicio de sesión (puedes tener varias).
 - **Cambia de cuenta a mitad de conversación** (`/account` o la barra de la sesión): la conversación sigue donde estaba, con
@@ -121,7 +121,13 @@ Pueden trabajar cada una en su propio worktree para no chocar entre sí.
 - **Panel de cambios (`Ctrl+G`)**: archivos modificados con +/−, diff de cada uno, commit (o «que lo haga el agente»), push y
   creación de pull request con `gh`.
 - **Worktrees**: «Aislar en un worktree» da a la sesión su propia rama y carpeta, así varias sesiones editan el mismo
-  repositorio sin pisarse. Después fusionas en el repositorio original o descartas el worktree desde el mismo panel.
+  repositorio sin pisarse. Después fusionas en el repositorio original o descartas el worktree desde el mismo panel. Al crearlo se
+  copian los `.env` y, si lo configuras, se instalan las dependencias (o lo que diga tu comando).
+- **Comenta el diff**: haz clic en el número de una línea (o arrastra por varias), escribe qué cambiar y manda todos los
+  comentarios juntos al agente. **Revisar** pide a otra instancia de Claude, que solo puede leer, que busque errores y los
+  deje como comentarios en el mismo diff.
+- **Sigue el pull request** sin salir de Orquesta: pruebas, comentarios de la revisión y fusión. Un botón le manda al agente
+  los registros de lo que falla y, si lo activas en ese PR, lo **arregla solo** o lo **fusiona** cuando todo está en verde.
 - **Puntos de restauración automáticos**: antes de cada mensaje se guarda una foto de los archivos. Restaura con un clic (o
   con el botón ↺ del mensaje) y, si quieres, avisa al agente de lo que pasó. Antes de restaurar se guarda el estado actual,
   así que también se puede deshacer.
@@ -146,6 +152,8 @@ Pueden trabajar cada una en su propio worktree para no chocar entre sí.
 
 ### Un compositor pensado para trabajar
 
+- **Dicta** en vez de escribir (micrófono o `Ctrl+M`): el texto aparece mientras hablas. Se transcribe en tu computador con
+  Whisper, sin enviar tu voz a ningún sitio ni gastar uso. La primera vez descarga el modelo (575 MB).
 - Pega o arrastra **imágenes**, o usa el botón de **captura de pantalla con recorte** (`Ctrl+Shift+S`).
 - `@` menciona archivos de la carpeta con búsqueda difusa (respeta `.gitignore`); `↑` recupera tu último mensaje.
 - `/` abre los comandos de Orquesta (`/model`, `/effort`, `/mode`, `/account`, `/compact`, `/clear`, `/context`, `/sudo`,
@@ -218,6 +226,7 @@ en [API.md](API.md).
 | `Ctrl+T` | Terminal integrada |
 | `Ctrl+D` | Dividir la vista en dos paneles (`Alt+←` / `Alt+→` cambia de panel) |
 | `Ctrl+F` | Buscar dentro de la conversación (`Enter` / `Shift+Enter` para saltar) |
+| `Ctrl+M` | Dictar (mantenlo pulsado para hablar y soltar) |
 | `Ctrl+Shift+S` | Captura de pantalla con recorte |
 | `Ctrl`+clic | Abrir una sesión en el otro panel |
 | `Enter` / `Shift+Enter` | Enviar / nueva línea |
@@ -231,8 +240,9 @@ en [API.md](API.md).
 - Linux de escritorio.
 - [Rust](https://rustup.rs) (para compilar) y **Electron del sistema** (en Arch: `sudo pacman -S electron`).
 - El CLI de **Claude Code** (`claude`), con al menos una cuenta con sesión iniciada.
-- Opcionales: [`opencode`](https://opencode.ai) (modelos gratis, otros proveedores y Ollama),
-  [`codex`](https://github.com/openai/codex) (ChatGPT), [Ollama](https://ollama.com) (modelos locales) y
+- Opcionales: [`opencode`](https://opencode.ai) (modelos gratis, otros proveedores y modelos locales),
+  [`codex`](https://github.com/openai/codex) (ChatGPT), [Ollama](https://ollama.com) o
+  [llama.cpp](https://github.com/ggml-org/llama.cpp) (modelos locales; `llama-server` en el puerto 11435 o en el 8080) y
   [`gh`](https://cli.github.com) (crear pull requests desde el panel de cambios). Para las capturas con recorte hace falta
   Spectacle, `grim` + `slurp` o `gnome-screenshot`.
 
