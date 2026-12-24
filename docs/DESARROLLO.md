@@ -71,6 +71,10 @@ se gaste cuota, Electron dentro de un Xvfb y las imágenes tomadas por el protoc
   suya desde un turno: `turn` 1 = el primero, -1 = el último; `mode` continue/edit; `prompt` y `worktree` opcionales; la rama
   queda también como tarea suya) y `delete_sessions` (solo las que creó y que no estén trabajando). `start_session` acepta `worktree: true`. Las sesiones hijas no aparecen en el historial
   ni en «Abiertas», solo en el panel de tareas del jefe, y los permisos que pidan los aprueba el usuario en la interfaz.
+- **Sin ser jefe**, las sesiones de Claude tienen las mismas herramientas (`may_delegate`), pero `start_session` pasa por `approve_task`:
+  pregunta al usuario con `ask_user` (una solicitud pendiente con `own: true`) en cualquier modo de permisos, y no admite sudo ni otro
+  modo. «Permitir siempre» activa Jefe. Solo manejan las sesiones que crearon. Las tareas y las sesiones de OpenCode/Codex no las tienen.
+  Cada sesión se identifica con su propio secreto (`mcp_token`), así que no puede actuar en nombre de otra.
 - **Eliminar conversaciones**: las de Claude van a la papelera; las de OpenCode/Codex se borran con su propio comando
   (definitivo). Si el archivo de una tarea se borra por fuera de Orquesta, deja de listarse.
 - **Worktrees**: «Aislar en un worktree» crea rama y carpeta propias en `~/.local/state/orquesta/worktrees/`. Desde el panel

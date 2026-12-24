@@ -90,9 +90,14 @@ aprobados con un clic y conversaciones que siguen con otra cuenta cuando una se 
   <img src="docs/capturas/busqueda.png" alt="Búsqueda dentro del contenido de las conversaciones" width="800">
 </p>
 
+### Subagentes en cualquier modelo
+
+Pídele a Claude «haz esto con un subagente en Qwen» (o en DeepSeek, en otra de tus cuentas…) y Orquesta te muestra a quién y qué le
+va a encargar. Si lo permites, aparece como subconversación, donde puedes verlo trabajar, hablarle o detenerlo.
+
 ### Sesiones «jefe»: un agente que dirige a otros
 
-Activa 👑 **Jefe** en una sesión y podrá crear sesiones en otras cuentas y motores, darles instrucciones, esperar sus
+Activa 👑 **Jefe** en una sesión y podrá crear, sin preguntarte cada vez, sesiones en otras cuentas y motores, darles instrucciones, esperar sus
 resultados, leerlas, ramificarlas desde un turno anterior y borrarlas (mediante un servidor MCP propio, `orquesta mcp`). Las tareas que crea aparecen como
 subconversaciones dentro del chat del jefe, con su estado, y los permisos que pidan los apruebas tú desde la interfaz.
 Pueden trabajar cada una en su propio worktree para no chocar entre sí.

@@ -225,9 +225,9 @@ fn checks(app: &Arc<App>, deep: bool) -> Vec<Check> {
     }));
     {
         let (exe, port, secret) = (app.exe.clone(), cfg.port, app.secret.clone());
-        add("jefe", g, "Herramientas de la sesión jefe", 15, Box::new(move || {
+        add("jefe", g, "Herramientas para crear subagentes", 15, Box::new(move || {
             let mut c = Command::new(exe);
-            c.arg("mcp").env("ORQUESTA_URL", format!("http://127.0.0.1:{port}")).env("ORQUESTA_SECRET", secret).env("ORQUESTA_SESSION", "diagnostico");
+            c.arg("mcp").env("ORQUESTA_URL", format!("http://127.0.0.1:{port}")).env("ORQUESTA_SECRET", secret);
             let ask = [json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
                 json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "list_accounts", "arguments": {}}})];
             let r = talk(c, &ask, 12, |v| v["id"] == 2)?;

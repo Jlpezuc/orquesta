@@ -176,7 +176,7 @@ pub async fn notices(app: Arc<App>) {
                     s["pending"].as_array().into_iter().flatten().filter_map(|p| p["requestId"].as_str().map(String::from)).collect();
                 let (prev, old) = last.insert(id.clone(), (st.clone(), reqs.clone())).unwrap_or_default();
                 if let Some(p) = s["pending"].as_array().into_iter().flatten().find(|p| !old.contains(p["requestId"].as_str().unwrap_or(""))) {
-                    (id, "permission", format!("Quiere usar {}", p["tool"].as_str().unwrap_or("una herramienta")), child)
+                    (id, "permission", format!("Quiere {}", crate::app::wants(p)), child)
                 } else if matches!(prev.as_str(), "working" | "permission") && (st == "idle" || st == "error") {
                     let live = app.live(&id);
                     if live.as_ref().is_some_and(|l| l.interrupted.swap(false, Ordering::Relaxed)) {
