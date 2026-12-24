@@ -43,6 +43,8 @@ pub struct SessionOpts {
     pub autocompact: Option<String>,
     pub sudo: bool,
     pub boss: bool,
+    /// Conversación de «Mensajes»: solo correo y WhatsApp, sin archivos ni terminal (ver `inbox.rs`).
+    pub inbox: bool,
     pub name: Option<String>,
     pub parent: Option<String>,
     pub add_dirs: Vec<String>,
@@ -55,6 +57,8 @@ pub struct SessionOpts {
     pub repo: Option<String>,
     /// Servidores MCP elegidos para esta sesión (None = los activados por defecto).
     pub mcp: Option<Vec<String>>,
+    /// Rama de otra conversación: de dónde salió y desde qué punto (ver `branch.rs`).
+    pub fork: Option<crate::branch::Fork>,
     /// Solo al crear: pedir un worktree aislado.
     #[serde(skip)]
     pub want_worktree: bool,
@@ -103,6 +107,13 @@ impl Live {
     }
 }
 
+/// Opciones con que se abre cada sesión del CLI (el diagnóstico comprueba que las siga aceptando).
+pub const CLI_BASE: [&str; 12] = [
+    "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+    "--include-partial-messages", "--permission-prompt-tool", "stdio",
+    "--allow-dangerously-skip-permissions", "--system-prompt-snapshot", "off",
+];
+
 pub struct App {
     pub cfg: RwLock<Config>,
     pub secret: String,
@@ -113,6 +124,8 @@ pub struct App {
     pub sessions: Mutex<HashMap<String, Arc<Live>>>,
     pub meta: Mutex<HashMap<String, SessionOpts>>,
     pub usage: Mutex<HashMap<String, Value>>,
+    /// Cuentas de Claude cuya sesión caducó o se cerró (se ve en la interfaz para volver a iniciarla).
+    pub logged_out: Mutex<std::collections::HashSet<String>>,
     pub tx: broadcast::Sender<String>,
     /// Últimos eventos numerados, para la API local (Puente…).
     pub bus: crate::api::Bus,
@@ -137,6 +150,14 @@ fn load_json<T: for<'a> Deserialize<'a> + Default>(name: &str) -> T {
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default()
+}
+
+/// ¿El error de `claude` dice que hay que volver a iniciar sesión?
+pub fn auth_error(msg: &str) -> bool {
+    let m = msg.to_lowercase();
+    ["/login", "not logged in", "oauth token has expired", "authentication_error", "invalid api key", "token has been revoked"]
+        .iter()
+        .any(|k| m.contains(k))
 }
 
 const MODEL_WINDOWS: &[(&str, u64)] = &[("[1m]", 1_000_000)];
@@ -167,6 +188,7 @@ impl App {
             sessions: Mutex::new(HashMap::new()),
             meta: Mutex::new(load_json("sessions.json")),
             usage: Mutex::new(load_json("usage.json")),
+            logged_out: Mutex::new(Default::default()),
             tx,
             bus: crate::api::Bus::new(),
             service,
@@ -186,7 +208,7 @@ impl App {
         let _ = self.tx.send(v.to_string());
     }
 
-    fn save_meta(&self) {
+    pub(crate) fn save_meta(&self) {
         let data = serde_json::to_string(&*self.meta.lock().unwrap()).unwrap_or_default();
         let _ = config::write_private(&config::state_dir().join("sessions.json"), &data);
     }
@@ -252,6 +274,7 @@ impl App {
     pub fn accounts_json(&self) -> Value {
         let cfg = self.cfg.read().unwrap();
         let usage = self.usage.lock().unwrap();
+        let out = self.logged_out.lock().unwrap().clone();
         let sessions = self.sessions.lock().unwrap();
         let mut live: HashMap<String, (u64, u64)> = HashMap::new();
         for l in sessions.values() {
@@ -274,6 +297,7 @@ impl App {
                         "plan": a.plan, "auth": a.auth_kind(), "configDir": a.config_dir,
                         "isDefault": cfg.default_account.as_deref() == Some(a.id.as_str()),
                         "usage": usage.get(&a.id), "running": running, "busy": busy,
+                        "loggedOut": out.contains(&a.id),
                     })
                 })
                 .collect(),
@@ -295,8 +319,12 @@ impl App {
             anyhow!("respuesta inesperada: {}", String::from_utf8_lossy(&out.stderr).trim().to_string())
         })?;
         if v["loggedIn"].as_bool() != Some(true) {
+            if self.logged_out.lock().unwrap().insert(id.to_string()) {
+                self.emit(json!({"t": "accounts"}));
+            }
             bail!("la cuenta no tiene sesión iniciada");
         }
+        self.logged_out.lock().unwrap().remove(id);
         {
             let mut cfg = self.cfg.write().unwrap();
             if let Some(a) = cfg.accounts.iter_mut().find(|a| a.id == id) {
@@ -337,7 +365,11 @@ impl App {
                     got = true;
                 }
                 if v["type"] == "result" && v["is_error"] == true && !got {
-                    bail!("{}", v["result"].as_str().unwrap_or("error"));
+                    let msg = v["result"].as_str().unwrap_or("error");
+                    if auth_error(msg) && self.logged_out.lock().unwrap().insert(id.to_string()) {
+                        self.emit(json!({"t": "accounts"}));
+                    }
+                    bail!("{msg}");
                 }
             }
         }
@@ -530,6 +562,15 @@ impl App {
                  el usuario la fusionará desde Orquesta."
             ));
         }
+        // Rama en otra carpeta: los mensajes heredados nombran rutas de la original (el historial no se toca).
+        if let Some(f) = opts.fork.as_ref().filter(|f| !f.cwd.is_empty() && f.cwd != opts.cwd) {
+            s.push_str(&format!(
+                " Esta conversación continúa otra que trabajaba en {}: las rutas de esa carpeta que aparecen en los mensajes \
+                 anteriores corresponden ahora a {} (copia de los archivos tal como estaban en ese punto). Lee y edita \
+                 siempre aquí, no en la carpeta original.",
+                f.cwd, opts.cwd
+            ));
+        }
         if opts.boss {
             s.push_str(&format!(
                 " Eres la sesión jefe (id {}). Con las herramientas mcp__orquesta__* creas sesiones en otras cuentas y \
@@ -544,6 +585,9 @@ impl App {
                 l.id,
                 self.accounts_brief()
             ));
+        }
+        if opts.inbox {
+            s.push_str(&crate::inbox::prompt(self));
         }
         if let Some(p) = &opts.parent {
             s.push_str(&format!(
@@ -604,9 +648,16 @@ impl App {
             if st.stdin.is_some() {
                 return Ok(());
             }
-            st.opts.clone()
+            let mut o = st.opts.clone();
+            if o.inbox {
+                crate::inbox::harden(&mut o);
+            }
+            o
         };
         let acc = self.account(&opts.account)?;
+        if acc.is_acp() && opts.inbox {
+            bail!("las conversaciones de Mensajes solo usan cuentas de Claude");
+        }
         if acc.is_acp() {
             return self.spawn_acp(l, &acc, opts);
         }
@@ -627,11 +678,7 @@ impl App {
 
         let bin = self.cfg.read().unwrap().bin();
         let mut cmd = Command::new(bin);
-        cmd.args([
-            "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-            "--include-partial-messages", "--permission-prompt-tool", "stdio",
-            "--allow-dangerously-skip-permissions", "--system-prompt-snapshot", "off",
-        ]);
+        cmd.args(CLI_BASE);
         if resume {
             cmd.args(["--resume", &l.id]);
         } else {
@@ -675,6 +722,19 @@ impl App {
                     "ORQUESTA_SESSION": l.id,
                 }
             }));
+        }
+        if opts.inbox {
+            let port = self.cfg.read().unwrap().port;
+            servers.insert("mensajes".into(), json!({
+                "command": self.exe,
+                "args": ["mcp", "mensajes"],
+                "env": {
+                    "ORQUESTA_URL": format!("http://127.0.0.1:{port}"),
+                    "ORQUESTA_SECRET": self.secret,
+                    "ORQUESTA_SESSION": l.id,
+                }
+            }));
+            cmd.args(crate::inbox::cli_args());
         }
         if !servers.is_empty() {
             // En un archivo privado (no en la línea de comandos, donde `ps` mostraría las claves).
@@ -899,6 +959,9 @@ impl App {
                         st.last_error = v["result"].as_str().map(String::from).or_else(|| Some("error".into()));
                     }
                 }
+                if v["is_error"] == true && auth_error(v["result"].as_str().unwrap_or("")) {
+                    self.logged_out.lock().unwrap().insert(account.clone());
+                }
                 self.emit(json!({"t": "ev", "sid": l.id, "ev": {
                     "type": "result", "subtype": v["subtype"], "is_error": v["is_error"],
                     "result": if v["is_error"] == true { v["result"].clone() } else { Value::Null },
@@ -963,9 +1026,12 @@ impl App {
                 bail!("imagen no soportada ({mt})");
             }
         }
-        // Punto de restauración antes de que el agente toque nada (solo en repos git).
+        // el CLI guarda el mensaje con este mismo uuid: así nadie lo muestra dos veces
+        let uuid = uuid::Uuid::new_v4().to_string();
+        // Punto de restauración antes de que el agente toque nada (solo en repos git). Lleva el uuid del
+        // mensaje para encontrarlo al ramificar desde ese punto.
         let cwd = l.st.lock().unwrap().opts.cwd.clone();
-        if crate::extra::checkpoint(&l.id, &cwd, if text.trim().is_empty() { "(imagen)" } else { text }).is_some() {
+        if crate::extra::checkpoint_for(&l.id, &cwd, if text.trim().is_empty() { "(imagen)" } else { text }, Some(&uuid)).is_some() {
             self.emit(json!({"t": "checkpoints", "sid": l.id}));
         }
         // ¿primer mensaje de una conversación nueva sin nombre? → título automático en segundo plano
@@ -993,8 +1059,6 @@ impl App {
             self.spawn(l)?;
         }
         l.interrupted.store(false, std::sync::atomic::Ordering::Relaxed);
-        // el CLI guarda el mensaje con este mismo uuid: así nadie lo muestra dos veces
-        let uuid = uuid::Uuid::new_v4().to_string();
         if self.is_acp(l) {
             self.acp_prompt(l, text, images, &uuid);
         } else if images.is_empty() {
@@ -1273,6 +1337,13 @@ pub async fn notify_when_windowless(app: Arc<App>) {
                 } else if st == "error" {
                     desktop_notify(&app, "Orquesta: error", &format!("«{}» se detuvo con un error", title_of(s)));
                 }
+            }
+            Some("outbox") if windowless && !v["added"].is_null() => {
+                desktop_notify(&app, "Orquesta: mensaje por aprobar", &format!("Para {}", v["added"]["title"].as_str().unwrap_or("")))
+            }
+            Some("diag") if windowless && v["broken"].as_array().is_some_and(|b| !b.is_empty()) => {
+                let b: Vec<&str> = v["broken"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
+                desktop_notify(&app, "Orquesta: algo dejó de funcionar", &b.join("\n"))
             }
             Some("sudo_needed") if windowless => desktop_notify(&app, "Orquesta: sudo", "Una sesión necesita la contraseña de sudo"),
             _ => {}

@@ -208,7 +208,7 @@ fn clip(s: &str, n: usize) -> String {
     if one.chars().count() > n { format!("{}…", one.chars().take(n).collect::<String>()) } else { one }
 }
 
-fn title_of(app: &App, id: &str) -> String {
+pub(crate) fn title_of(app: &App, id: &str) -> String {
     let opts = app.live(id).map(|l| l.st.lock().unwrap().opts.clone()).or_else(|| app.meta.lock().unwrap().get(id).cloned());
     if let Some(n) = opts.as_ref().and_then(|o| o.name.clone()) {
         return n;
@@ -315,6 +315,9 @@ pub fn serve(app: Arc<App>) -> Result<()> {
         .route("/v1/conversations/{id}/messages", post(send))
         .route("/v1/conversations/{id}/permissions/{req}", post(permission))
         .route("/v1/conversations/{id}/children", get(children))
+        .route("/v1/conversations/{id}/branches", get(branches).post(branch_create))
+        .route("/v1/conversations/{id}/marks", get(marks).post(mark_add))
+        .route("/v1/conversations/{id}/marks/{mark}", axum::routing::patch(mark_rename).delete(mark_delete))
         .route("/v1/conversations/{id}/context", get(context))
         .route("/v1/conversations/{id}/{action}", post(action))
         .route("/v1/sudo/{action}", post(sudo))
@@ -482,6 +485,7 @@ fn row(app: &App, id: &str, title: String, cwd: Option<String>, account: Option<
         "account": o.as_ref().map(|o| o.account.clone()).filter(|a| !a.is_empty()).or(account),
         "open": l.is_some(), "status": "closed", "pending": 0,
         "parent": o.as_ref().and_then(|o| o.parent.clone()), "branch": o.as_ref().and_then(|o| o.branch.clone()),
+        "fork": o.as_ref().and_then(|o| o.fork.clone()),
         "model": o.as_ref().map(|o| o.model.clone()), "effort": o.as_ref().map(|o| o.effort.clone()),
         "permission_mode": o.as_ref().map(|o| o.permission_mode.clone()), "boss": o.as_ref().is_some_and(|o| o.boss),
         "sudo": o.as_ref().is_some_and(|o| o.sudo),
@@ -732,6 +736,81 @@ async fn children(State(api): S, Path(id): Path<String>) -> R {
     .await
 }
 
+// ---------------------------------------------------------------- ramas y marcadores
+
+async fn branches(State(api): S, Path(id): Path<String>) -> R {
+    run(move || {
+        let app = &api.app;
+        let own = known(app, &id)?;
+        if app.conv_is_acp(&own) {
+            return Err(Fail(StatusCode::CONFLICT, crate::branch::ACP_MSG.into()));
+        }
+        let mut v = app.branch_tree(&own);
+        v["marks"] = json!(app.marks_view(&own));
+        Ok(v)
+    })
+    .await
+}
+
+async fn branch_create(State(api): S, Path(id): Path<String>, Body(b): Body) -> R {
+    run(move || {
+        let app = &api.app;
+        let own = known(app, &id)?;
+        sudo_conv(app, &own)?;
+        if app.conv_is_acp(&own) {
+            return Err(Fail(StatusCode::CONFLICT, crate::branch::ACP_MSG.into()));
+        }
+        let uuid = b["uuid"].as_str().unwrap_or("");
+        if uuid.is_empty() {
+            return Err(Fail(StatusCode::BAD_REQUEST, "falta uuid (el del mensaje desde el que ramificar)".into()));
+        }
+        let mode = b["mode"].as_str().unwrap_or("continue");
+        let files = b["files"].as_str().unwrap_or("keep");
+        let mut v = app.fork(&own, uuid, mode, files, b["name"].as_str())?;
+        let nid = v["id"].as_str().unwrap_or("").to_string();
+        v["conversation"] = row(app, &nid, title_of(app, &nid), None, None, now(), 0);
+        Ok(v)
+    })
+    .await
+}
+
+async fn marks(State(api): S, Path(id): Path<String>) -> R {
+    run(move || {
+        let own = known(&api.app, &id)?;
+        Ok(json!({"marks": api.app.marks_view(&own)}))
+    })
+    .await
+}
+
+async fn mark_add(State(api): S, Path(id): Path<String>, Body(b): Body) -> R {
+    run(move || {
+        let own = known(&api.app, &id)?;
+        if api.app.conv_is_acp(&own) {
+            return Err(Fail(StatusCode::CONFLICT, crate::branch::ACP_MSG.into()));
+        }
+        Ok(json!({"mark": api.app.add_mark(&own, b["uuid"].as_str(), b["name"].as_str().unwrap_or(""))?}))
+    })
+    .await
+}
+
+async fn mark_rename(State(api): S, Path((id, mark)): Path<(String, String)>, Body(b): Body) -> R {
+    run(move || {
+        let own = known(&api.app, &id)?;
+        api.app.rename_mark(&own, &mark, b["name"].as_str().unwrap_or(""))?;
+        Ok(json!({"ok": true}))
+    })
+    .await
+}
+
+async fn mark_delete(State(api): S, Path((id, mark)): Path<(String, String)>) -> R {
+    run(move || {
+        let own = known(&api.app, &id)?;
+        api.app.delete_mark(&own, &mark)?;
+        Ok(json!({"ok": true}))
+    })
+    .await
+}
+
 async fn action(State(api): S, Path((id, what)): Path<(String, String)>, Body(b): Body) -> R {
     if what == "retitle" {
         let own = known(&api.app, &id)?;
@@ -771,7 +850,7 @@ async fn action(State(api): S, Path((id, what)): Path<(String, String)>, Body(b)
 async fn remove(State(api): S, Path(id): Path<String>, Query(q): Query<HashMap<String, String>>) -> R {
     run(move || {
         let own = known(&api.app, &id)?;
-        api.app.delete_conversation(&own, q.get("children").is_none_or(|x| x != "0"))?;
+        api.app.delete_conversation_full(&own, q.get("children").is_none_or(|x| x != "0"), q.get("branches").is_some_and(|x| x == "1"))?;
         Ok(json!({"ok": true}))
     })
     .await
@@ -796,8 +875,8 @@ async fn sudo(State(api): S, Path(what): Path<String>, Body(b): Body) -> R {
 /// el PC, gestionan cuentas o permiten definir comandos (servidores MCP).
 const RPC: &[&str] = &[
     "accounts", "refresh_usage", "usage_history", "search", "files", "read_file", "ls", "mkdir", "favorite", "git_status", "git_diff",
-    "git_commit", "git_push", "git_pr", "worktree_merge", "worktree_remove", "ckpt_list", "ckpt_restore", "prompts_save", "schedule_save",
-    "schedule_delete", "schedule_run",
+    "git_commit", "git_push", "git_pr", "worktree_merge", "worktree_remove", "ckpt_list", "ckpt_restore", "branch_preview", "prompts_save", "schedule_save",
+    "schedule_delete", "schedule_run", "inbox_state", "inbox_start", "inbox_send", "inbox_discard", "diag", "diag_last",
 ];
 
 async fn rpc(State(api): S, Path(method): Path<String>, Body(b): Body) -> R {
@@ -850,7 +929,7 @@ fn once(key: Option<&str>, f: impl FnOnce() -> Result<Value>) -> std::result::Re
 
 // ---------------------------------------------------------------- eventos (SSE)
 
-const GLOBAL: &[&str] = &["session", "notice", "closed", "history", "accounts", "usage", "sudo", "sudo_needed", "schedules"];
+const GLOBAL: &[&str] = &["session", "notice", "closed", "history", "accounts", "usage", "sudo", "sudo_needed", "schedules", "branches", "outbox", "diag"];
 
 async fn events_all(State(api): S, Query(q): Query<HashMap<String, String>>, headers: HeaderMap) -> Response {
     stream(api.app, None, &q, &headers)

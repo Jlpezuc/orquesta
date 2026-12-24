@@ -105,6 +105,7 @@ function append(el, kids) {
 }
 
 const ICONS = {
+  mail: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3.5 7 8.5 6 8.5-6"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   x: '<path d="M18 6 6 18M6 6l12 12"/>',
   sliders: '<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>',
@@ -157,6 +158,7 @@ const ICONS = {
   activity: '<path d="M22 12h-4l-3 9L9 3l-3 9H2"/>',
   clock: '<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>',
   bookmark: '<path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>',
+  branch: '<circle cx="6" cy="5" r="2.2"/><circle cx="6" cy="19" r="2.2"/><circle cx="18" cy="8" r="2.2"/><path d="M6 7.2v9.6M18 10.2c0 4.3-5.5 4.1-10.4 7"/>',
   plugMcp: '<path d="M12 22v-5M9 8V2M15 8V2M18 8v5a6 6 0 0 1-12 0V8Z"/>',
   sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
   moon: '<path d="M20.5 13.5A8.5 8.5 0 1 1 10.5 3.5a6.8 6.8 0 0 0 10 10z"/>',
@@ -597,11 +599,20 @@ function onEvent(m) {
     }
     case 'accounts': reloadAccounts(); break;
     case 'history': loadHistory(); refreshKids(); break;
+    case 'branches':
+      S.panes.forEach((p, i) => {
+        if (!p.chat) return;
+        refreshMarks(p);
+        if (p.side === 'branches') withPane(i, renderSidePanel);
+      });
+      loadHistory();
+      break;
     case 'commands':
       S.panes.forEach((p) => { if (p.sid === m.sid) p.commands = mapCommands(m.commands); });
       break;
     case 'sudo': S.sudo = !!m.unlocked; scheduleSide(); S.panes.forEach((p, i) => p.view && withPane(i, renderToolbar)); break;
-    case 'terms': S.panes.forEach((p, i) => { if (p.sid === m.owner && p.termOpen) withPane(i, () => syncTerms()); }); break;
+    case 'login': S.loginDone?.(m); if (!S.loginDone) toast(m.ok ? `«${accLabel(m.account)}» vuelve a tener sesión` : `No se pudo iniciar sesión: ${m.error}`, m.ok ? 'info' : 'err'); break;
+    case 'terms': S.loginTerms?.(m.owner); S.panes.forEach((p, i) => { if (p.sid === m.owner && p.termOpen) withPane(i, () => syncTerms()); }); break;
     case 'sudo_needed': {
       const s = session(m.sid);
       const who = s ? sessTitle(s) : null;
@@ -616,6 +627,27 @@ function onEvent(m) {
       S.panes.forEach((p, i) => { if (p.sid === m.sid) withPane(i, () => { detachTerms(p); S.current = null; renderMain(); }); });
       scheduleSide();
       break;
+    case 'outbox':
+      S.outbox = m.pending;
+      if (m.added) {
+        if (!S.inboxLoad) toast(`Respuesta para «${m.added.title}» lista para aprobar`);
+        notify('Orquesta: mensaje por aprobar', `Para ${m.added.title}`, m.added.sid);
+      }
+      S.inboxLoad?.();
+      S.panes.forEach((p, i) => p.view && withPane(i, renderToolbar));
+      scheduleSide();
+      break;
+    case 'diag':
+      S.diagEvent?.(m);
+      if (m.state === 'done') {
+        S.diag = m.result;
+        if (m.broken?.length) {
+          if (!S.diagEvent) toast(`Dejó de funcionar: ${m.broken.join(' · ')}`, 'err');
+          notify('Orquesta: algo dejó de funcionar', m.broken.join(' · '));
+        }
+        scheduleSide();
+      }
+      break;
     case 'resync': loadState(); break;
   }
 }
@@ -629,7 +661,7 @@ async function loadState() {
       accounts: st.accounts, sessions: st.sessions, sudo: st.sudo, defaults: st.defaults, favorites: st.favorites,
       ocModels: st.ocModels, hasCodex: st.hasCodex, hasAdapter: st.hasAdapter, home: st.home, defaultAccount: st.defaultAccount,
       mcpServers: st.mcpServers, prompts: st.prompts, schedules: st.schedules,
-      remote: st.remote, remoteSeen: st.remoteSeen, service: st.service,
+      remote: st.remote, remoteSeen: st.remoteSeen, service: st.service, outbox: st.outbox, diag: st.diag,
     });
     if (S.filter && !acc(S.filter)) S.filter = null;
     renderSide();
@@ -692,11 +724,15 @@ function scheduleSide() {
   requestAnimationFrame(() => { sideQueued = false; renderSide(); });
 }
 
+const diagBad = () => (S.diag?.checks || []).filter((c) => c.status === 'fail').length;
+
 function renderSide() {
   fill($('#top-actions'), 
     S.sudo
       ? ib('unlock', 'sudo desbloqueado: clic para bloquear y olvidar la contraseña', async () => { await act('sudo_lock', {}, 'sudo bloqueado: contraseña olvidada'); }, 'on')
       : ib('lock', 'Desbloquear sudo', () => sudoModal()),
+    h('span', { class: 'ib-wrap' }, ib('mail', S.outbox ? `Mensajes: ${plural(S.outbox, 'respuesta')} por aprobar` : 'Mensajes: correo y WhatsApp', inboxModal, S.outbox ? 'on' : ''), S.outbox ? h('i', { class: 'ib-n' }, S.outbox) : null),
+    ib('activity', diagBad() ? `Diagnóstico: ${plural(diagBad(), 'problema')}` : 'Diagnóstico: ver si todo funciona', diagModal, diagBad() ? 'alert' : ''),
     ib('clock', 'Tareas programadas', schedulesModal, (S.schedules || []).some((x) => x.enabled) ? 'on' : ''),
     ib('sliders', 'Ajustes', settingsModal),
   );
@@ -735,7 +771,8 @@ function accActions(a) {
       ['refresh', 'Volver a leer modelos y conversaciones', () => { loadHistory(true, 0); toast('Leyendo modelos de opencode…'); }]];
   }
   if (a.auth === 'codex') return [add, ['key', 'Iniciar sesión con ChatGPT', () => terminal({ what: 'codex_login', id: a.id }, 'Inicia sesión con tu cuenta ChatGPT en la terminal')], edit];
-  return [add, ['refresh', 'Actualizar uso', () => refreshUsage(a.id)], ['activity', 'Historial de uso (7 días)', () => usageModal(a)], edit];
+  const login = ['key', 'Volver a iniciar sesión', () => loginModal(a)];
+  return [add, ['refresh', 'Actualizar uso', () => refreshUsage(a.id)], ['activity', 'Historial de uso (7 días)', () => usageModal(a)], login, edit];
 }
 
 /** Tarjeta de cuenta: plegada es una línea con sus medidores; abierta muestra correo, plan y reinicios. */
@@ -755,6 +792,7 @@ function accCard(a) {
     a.isDefault ? h('span', { class: 'acc-star', tip: 'Cuenta principal' }, '★') : null,
     a.running > 0 ? h('span', { class: 'acc-live', tip: plural(a.running, 'sesión activa', 'sesiones activas') }, h('span', { class: 'dot', vars: { '--c': 'var(--run)' } }), open ? plural(a.running, 'activa') : a.running) : null,
     open ? null : codex ? h('span', { class: 'acc-mini text', style: `color:${codex[1]}` }, a.logged && S.hasAdapter ? 'lista' : 'sin conectar')
+      : a.loggedOut ? h('button', { class: 'acc-mini text acc-relogin', type: 'button', tip: 'La sesión caducó: inicia sesión de nuevo', onclick: (e) => { e.stopPropagation(); loginModal(a); } }, ic('key'), 'Iniciar sesión')
       : models ? h('span', { class: 'acc-mini text' }, models)
         : u.fiveHour?.utilization == null && u.sevenDay?.utilization == null ? h('span', { class: 'acc-mini text' }, 'sin datos')
         : h('span', { class: 'acc-mini' }, miniMeter('Ventana de 5 h', u.fiveHour), miniMeter('Semana', u.sevenDay)),
@@ -775,6 +813,8 @@ function accCard(a) {
       h('div', { class: 'acc-sub' },
         h('span', { class: 'ellipsis' }, a.email || (a.auth === 'token' ? 'token (sin correo)' : 'sin verificar')),
         a.plan ? h('span', { class: 'badge' }, planLabel(a.plan)) : null),
+      a.loggedOut ? h('div', { class: 'acc-state' }, h('span', { class: 'dot', vars: { '--c': 'var(--warn)' } }), h('span', { style: 'color:var(--warn)' }, 'Sesión caducada'),
+        h('button', { class: 'btn small', type: 'button', onclick: () => loginModal(a) }, ic('key'), 'Iniciar sesión')) : null,
       meter('5 h', u.fiveHour), meter('Semana', u.sevenDay)]);
   }
   return el;
@@ -886,6 +926,7 @@ function renderOpen() {
       const kids = S.sessions.filter((c) => c.opts.parent === s.id).length;
       let sub = `${accLabel(s.opts.account)} · ${base(s.opts.repo || s.opts.cwd)}`;
       if (kids) sub += ` · ${plural(kids, 'tarea')}`;
+      if (s.opts.fork) sub = `rama ${s.opts.fork.n || ''} · ${sub}`;
       return row({
         sel: shown(s.id) || parents.has(s.id), color: accColor(s.opts.account), title: sessTitle(s),
         crown: s.opts.boss || kids > 0, sub, status: s.status, unread: S.unread.has(s.id),
@@ -916,12 +957,19 @@ async function generateTitle(id) {
   if (t) toast(`Título: ${t}`);
 }
 
-function histRow(it) {
-  let sub = S.groupBy === 'project' ? ago(it.mtime) : `${base(it.cwd)} · ${ago(it.mtime)}`;
-  if (it.account) sub += ` · ${accLabel(it.account)}`;
+function histRow(it, depth = 0, rootTitle = null) {
+  let sub = S.groupBy === 'project' || depth ? ago(it.mtime) : `${base(it.cwd)} · ${ago(it.mtime)}`;
+  if (it.account && !depth) sub += ` · ${accLabel(it.account)}`;
   if (it.children) sub += ` · ${plural(it.children, 'tarea')}`;
-  return row({
-    color: accColor(it.account), title: it.name || it.title, crown: it.children > 0, sub,
+  let title = it.name || it.title;
+  if (it.fork && !depth) sub = `rama de «${histTitle(it.fork.from) || it.fork.from_title}» · ${sub}`;
+  else if (it.fork) {
+    // debajo de la original sobra repetir su título: «Título · rama 2» → «Rama 2»
+    if (rootTitle && title.startsWith(rootTitle + ' · ')) title = title.slice(rootTitle.length + 3).replace(/^./, (c) => c.toUpperCase());
+    sub = `${sub} · ${it.fork.mode === 'edit' ? 'mensaje editado' : `tras «${it.fork.label || '…'}»`}`;
+  }
+  const r = row({
+    color: accColor(it.account), title, crown: it.children > 0, sub,
     onClick: (e) => (e?.ctrlKey ? openInOtherPane(it.id) : select(it.id)),
     onMenu: (at) => popMenu(at, [
       { label: 'Abrir', icon: 'message', run: () => select(it.id) },
@@ -930,10 +978,32 @@ function histRow(it) {
       { label: 'Generar título', icon: 'sparkle', run: () => generateTitle(it.id) },
       it.cwd ? { label: 'Copiar ruta de la carpeta', icon: 'copy', run: () => copy(it.cwd, 'Ruta copiada') } : null,
       it.cwd ? { label: 'Nueva sesión en esta carpeta', icon: 'plus', run: () => newSessionModal(it.account, it.cwd) } : null,
+      isAcpAcc(acc(it.account)) ? null : { label: 'Ramas y marcadores', icon: 'branch', run: async () => { await select(it.id); toggleSide('branches', true); } },
       '-',
       { label: 'Eliminar…', icon: 'trash', danger: true, run: () => deleteConvModal(it) },
     ].filter(Boolean), { align: at instanceof Element ? 'right' : 'left' }),
   });
+  if (depth) { r.classList.add('nested'); r.style.setProperty('--depth', depth); r.prepend(h('span', { class: 'nest-ic' }, ic('branch'))); }
+  return r;
+}
+const histTitle = (id) => { const x = id && (session(id) || S.history.find((y) => y.id === id)); return x ? (x.opts ? sessTitle(x) : x.name || x.title) : null; };
+
+/** Filas del historial con las ramas debajo de su origen (si el origen está en la misma lista). */
+function histRows(list, all) {
+  const ids = new Set(all.map((x) => x.id));
+  const kids = new Map();
+  for (const it of all) {
+    const f = it.fork?.from;
+    if (f && ids.has(f)) { if (!kids.has(f)) kids.set(f, []); kids.get(f).push(it); }
+  }
+  const out = [];
+  const walk = (it, d, root) => {
+    out.push(histRow(it, d, root));
+    if (d > 6) return;
+    for (const k of (kids.get(it.id) || []).sort((a, b) => (a.fork.n || 0) - (b.fork.n || 0))) walk(k, d + 1, root);
+  };
+  for (const it of list) if (!(it.fork?.from && ids.has(it.fork.from))) walk(it, 0, it.name || it.title);
+  return out;
 }
 
 function renderHist() {
@@ -957,16 +1027,19 @@ function renderHist() {
         renderHist();
       } }, ic('chevD', 'chev'), ic('folder'), h('span', { class: 'ellipsis' }, base(cwd)), h('span', { class: 'n' }, list.length),
       h('button', { class: 'ib sm hover-only', type: 'button', tip: 'Nueva sesión en esta carpeta', onclick: (e) => { e.stopPropagation(); newSessionModal(list[0].account, cwd); } }, ic('plus'))));
-      if (!isClosed) for (const it of list.slice(0, 30)) out.push(histRow(it));
+      if (!isClosed) out.push(...histRows(list.slice(0, 30), items));
     }
   } else {
     const groups = [['Hoy', 86400], ['Esta semana', 7 * 86400], ['Este mes', 30 * 86400], ['Antes', Infinity]];
     let gi = -1;
     const t = now();
+    // una rama va debajo de su origen aunque sea más reciente (si el origen también está en la lista)
+    const ids = new Set(items.map((x) => x.id));
     for (const it of items) {
+      if (it.fork?.from && ids.has(it.fork.from)) continue;
       const g = groups.findIndex(([, max]) => t - it.mtime < max);
       if (g !== gi) { gi = g; out.push(h('div', { class: 'group-title' }, groups[g][0])); }
-      out.push(histRow(it));
+      out.push(...histRows([it], items));
     }
   }
   if (!items.length && !(S.query && S.searchHits?.length)) out.push(h('div', { class: 'empty' }, S.filter || S.query ? 'Sin resultados en los títulos' : 'Sin conversaciones todavía'));
@@ -1064,6 +1137,9 @@ class ChatView {
   constructor(parts, s) {
     Object.assign(this, parts);
     this.child = !!s.opts.parent;
+    this.sid = s.id;
+    this.canBranch = !isAcpAcc(acc(s.opts.account)); // ramas y marcadores: solo Claude
+    this.byUuid = new Map(); // uuid del mensaje -> último nodo que lo dibuja (marcadores, corte de la rama)
     this.seen = new Set();
     this.tools = new Map();
     this.prevUser = true;
@@ -1208,6 +1284,7 @@ class ChatView {
     }
     const boss = this.child && ev.local !== true;
     this.lastUser = text;
+    const uuid = ev.uuid;
     const pics = imgs.length ? h('div', { class: 'user-imgs' }, imgs.map((b) => {
       const src = b.source || {};
       const data = src.data || b.data || '';
@@ -1215,15 +1292,19 @@ class ChatView {
         ? h('img', { class: 'user-img', src: `data:${src.media_type || b.mimeType || 'image/png'};base64,${data}`, alt: '', onclick: (e) => viewImage(e.target.src) })
         : h('span', { class: 'img-chip' }, ic('paperclip'), 'imagen');
     })) : null;
-    this.add(h('div', { class: 'user-wrap' + (boss ? ' boss' : '') },
+    const node = h('div', { class: 'user-wrap' + (boss ? ' boss' : '') },
       h('div', { class: 'user-who' },
+        this.canBranch && uuid ? h('button', { class: 'user-act', type: 'button', tip: 'Ramificar o respaldar desde aquí', onclick: (e) => msgBranchMenu(e.currentTarget, this.sid, uuid, ev.queued ? 'queued' : 'user') }, ic('branch')) : null,
         text ? h('button', { class: 'user-act', type: 'button', tip: 'Restaurar los archivos a como estaban antes de este mensaje', onclick: () => restoreFromMessage(text) }, ic('history')) : null,
         text ? h('button', { class: 'user-act', type: 'button', tip: 'Copiar el mensaje', onclick: () => copy(text) }, ic('copy')) : null,
         boss ? '👑 jefe' : 'tú'),
       pics,
-      text ? h('div', { class: 'user-msg' }, text) : null), 'user');
+      text ? h('div', { class: 'user-msg' }, text) : null);
+    this.add(node, 'user');
+    if (uuid) this.byUuid.set(uuid, node);
   }
   assistant(ev) {
+    let last = null;
     for (const b of ev.message?.content || []) {
       if (b.type === 'text') {
         const t = (b.text || '').trim();
@@ -1231,15 +1312,54 @@ class ChatView {
         this.endStream();
         const el = h('div', { class: 'md msg', html: md(t) });
         linkPaths(el);
-        this.add(el, 'agent');
+        last = this.canBranch && ev.uuid ? h('div', { class: 'agent-msg' }, el, h('div', { class: 'msg-acts' },
+          h('button', { class: 'user-act', type: 'button', tip: 'Continuar desde aquí en una rama nueva', onclick: (e) => msgBranchMenu(e.currentTarget, this.sid, ev.uuid, 'agent') }, ic('branch')),
+          h('button', { class: 'user-act', type: 'button', tip: 'Respaldar aquí (marcador)', onclick: () => markModal(this.sid, ev.uuid) }, ic('bookmark')))) : el;
+        this.add(last, 'agent');
         highlightIn(el);
       } else if (b.type === 'thinking') {
         const t = (b.thinking || '').trim();
         if (!t) continue;
-        this.add(h('details', { class: 'fold' }, h('summary', null, ic('chevR', 'chev'), 'Razonamiento'), h('div', { class: 'fold-body selectable' }, t)), 'agent');
+        last = h('details', { class: 'fold' }, h('summary', null, ic('chevR', 'chev'), 'Razonamiento'), h('div', { class: 'fold-body selectable' }, t));
+        this.add(last, 'agent');
       } else if (b.type === 'tool_use') {
-        this.add(this.toolNode(b), 'agent');
+        last = this.toolNode(b);
+        this.add(last, 'agent');
       }
+    }
+    if (last && ev.uuid) this.byUuid.set(ev.uuid, last);
+  }
+  /** Marcadores y, en una rama, el punto donde empieza lo suyo. Se recolocan cada vez (son nodos sueltos). */
+  paintMarks(list, s) {
+    this.msgs.querySelectorAll(':scope > .chat-mark, :scope > .fork-line').forEach((n) => n.remove());
+    const f = s?.opts?.fork;
+    if (f) {
+      const from = f.from ? session(f.from) || S.history.find((x) => x.id === f.from) : null;
+      const fromTitle = from ? (from.opts ? sessTitle(from) : from.name || from.title) : f.from_title;
+      const line = h('div', { class: 'fork-line' }, ic('branch'),
+        h('span', null, f.at ? 'Aquí empieza esta rama de ' : 'Rama de cero de ',
+          f.from ? h('button', { class: 'link-btn', type: 'button', tip: 'Abrir la conversación de origen', onclick: () => select(f.from) }, `«${fromTitle}»`) : `«${fromTitle}» (borrada)`,
+          f.mode === 'edit' ? ' · mensaje editado' : ''));
+      const at = f.anchor && this.byUuid.get(f.anchor);
+      if (at) at.after(line);
+      else if (!f.at) this.msgs.prepend(line);
+    }
+    for (const { mark: m, owner, inherited } of list || []) {
+      const at = this.byUuid.get(m.uuid);
+      if (!at) continue;
+      const chip = h('button', { class: 'mark-chip' + (inherited ? ' inherited' : ''), type: 'button',
+        tip: inherited ? 'Marcador de la conversación de origen (este mensaje está en la copia)' : 'Marcador: clic para continuar desde aquí o editarlo' },
+      ic('bookmark'), h('span', { class: 'ellipsis' }, m.name || 'Marcador'), h('span', { class: 'when' }, ago(m.t)));
+      chip.onclick = () => popMenu(chip, [
+        { head: m.name || 'Marcador' },
+        { label: 'Continuar desde aquí en una rama nueva', icon: 'branch', run: () => branchModal(this.sid, m.uuid, 'continue') },
+        inherited ? null : { label: 'Renombrar…', icon: 'pencil', run: () => markModal(owner, m.uuid, m) },
+        inherited ? null : { label: 'Quitar el marcador', icon: 'trash', danger: true, run: () => act('mark_delete', { id: owner, mark: m.id }) },
+        '-',
+        { label: 'Ver ramas y marcadores', icon: 'list', run: () => toggleSide('branches', true) },
+      ].filter(Boolean));
+      const wrap = h('div', { class: 'chat-mark' }, chip);
+      at.after(wrap);
     }
   }
   toolNode(b) {
@@ -1453,6 +1573,7 @@ async function select(id) {
     pane.opening = null;
     pane.buffer = [];
     for (const m of buf) if (m.sid === s.id) S.chat.push(m.ev, true);
+    refreshMarks(pane);
     pane.fileView = null;
     updateCurrent();
     refreshGit();
@@ -1541,6 +1662,8 @@ function sessionMenu(at, s) {
     { label: 'Archivos', icon: 'folder', desc: 'Ctrl E', run: () => toggleSide('files', true) },
     { label: 'Panel de cambios', icon: 'git', desc: 'Ctrl G', run: () => toggleSide('git', true) },
     { label: 'Puntos de restauración', icon: 'history', run: () => toggleSide('ckpt', true) },
+    { label: 'Ramas y marcadores', icon: 'branch', run: () => toggleSide('branches', true) },
+    isAcpAcc(acc(o.account)) ? null : { label: 'Respaldar aquí (marcador)…', icon: 'bookmark', run: () => markModal(s.id) },
     { label: 'Vista previa web', icon: 'globe', desc: 'Ctrl B', run: () => toggleSide('preview', true) },
     { label: P().termOpen ? 'Ocultar la terminal' : 'Terminal integrada', icon: 'terminal', desc: 'Ctrl T', run: () => toggleTerm() },
     S.panes.length > 1
@@ -1552,7 +1675,8 @@ function sessionMenu(at, s) {
     s.running ? { label: 'Detener el proceso', icon: 'power', run: () => act('stop', { sid: s.id }) } : null,
     { label: 'Cerrar sesión', icon: 'x', run: () => closeSession(s.id) },
     { label: 'Eliminar conversación…', icon: 'trash', danger: true, run: () => deleteConvModal({
-      id: s.id, title: sessTitle(s), name: o.name, account: o.account, parent: o.parent, children: (S.kids[s.id]?.list || []).length }) },
+      id: s.id, title: sessTitle(s), name: o.name, account: o.account, parent: o.parent, children: (S.kids[s.id]?.list || []).length,
+      forks: S.history.find((x) => x.id === s.id)?.forks || 0, fork: o.fork }) },
   ].filter(Boolean), { align: 'right' });
 }
 
@@ -1583,6 +1707,7 @@ function renderHeader() {
     h('span', { class: 'chat-cwd ellipsis', tip: `${o.cwd}\n(clic para copiar)`, onclick: () => copy(o.cwd, 'Ruta copiada') }, shortPath(o.repo || o.cwd)),
     o.worktree ? h('span', { class: 'badge wt', tip: `Worktree aislado en ${o.worktree}` }, 'worktree') : null,
     gitChip,
+    forkChip(s),
     h('div', { class: 'grow' }),
     h('span', { class: 'pill' + (['idle', 'stopped', 'stopping'].includes(s.status) ? ' quiet' : ''), vars: { '--c': stColor } },
       s.status === 'working' ? h('span', { class: 'eq' }, h('i'), h('i'), h('i')) : h('span', { class: 'dot' }), stLabel),
@@ -1801,6 +1926,7 @@ const SIDE_TABS = [
   ['files', 'folder', 'Archivos', 'Ctrl E'],
   ['git', 'git', 'Cambios', 'Ctrl G'],
   ['ckpt', 'history', 'Restaurar', ''],
+  ['branches', 'branch', 'Ramas', ''],
   ['preview', 'globe', 'Vista previa', 'Ctrl B'],
 ];
 
@@ -1836,6 +1962,7 @@ function renderSidePanel() {
   if (pane.side === 'git') renderGitPanel();
   else if (pane.side === 'files') renderFiles();
   else if (pane.side === 'ckpt') renderCheckpoints();
+  else if (pane.side === 'branches') renderBranches();
   else if (pane.side === 'preview') renderPreview();
 }
 
@@ -2089,6 +2216,166 @@ async function restoreFromMessage(text) {
   const c = [...list].reverse().find((x) => x.text === key || key.startsWith(x.text));
   if (!c) { toast('No hay un punto de restauración para ese mensaje (solo en repos git y mensajes enviados desde Orquesta).', 'warn'); return; }
   restoreCheckpoint(s, c);
+}
+
+// ---- ramas y marcadores
+// Una rama es una conversación nueva con el historial exactamente igual hasta un punto (la original no cambia).
+// Un marcador («respaldar aquí») guarda un mensaje con nombre para volver a él cuando quieras.
+
+const ACP_BRANCH = 'Las ramas y los marcadores solo funcionan con conversaciones de Claude: OpenCode y Codex no permiten reanudar desde un punto exacto.';
+
+/** Vuelve a pedir los marcadores de la sesión de un panel y los dibuja en su chat. */
+async function refreshMarks(pane) {
+  const sid = pane.sid;
+  const s = session(sid);
+  if (!s || !pane.chat || !pane.chat.canBranch) { pane.chat?.paintMarks([], s); return; }
+  let list = [];
+  try { list = await rpc('marks', { id: sid }); } catch {}
+  if (pane.sid === sid && pane.chat) pane.chat.paintMarks(list, session(sid));
+}
+
+/** Menú de un mensaje: continuar en una rama, editar y reenviar, respaldar. */
+function msgBranchMenu(at, sid, uuid, kind) {
+  popMenu(at, [
+    { label: 'Continuar desde aquí en una rama nueva', icon: 'branch', desc: kind === 'agent' ? '' : 'con su respuesta', run: () => branchModal(sid, uuid, 'continue') },
+    kind === 'user' ? { label: 'Editar y reenviar en una rama nueva', icon: 'pencil', run: () => branchModal(sid, uuid, 'edit') } : null,
+    { label: 'Respaldar aquí (marcador)…', icon: 'bookmark', run: () => markModal(sid, uuid) },
+    '-',
+    { label: 'Ver ramas y marcadores', icon: 'list', run: () => toggleSide('branches', true) },
+  ].filter(Boolean), { align: kind === 'agent' ? 'left' : 'right' });
+}
+
+/** Crear un marcador (o renombrarlo si se pasa `m`). Sin uuid: en el último mensaje guardado. */
+function markModal(id, uuid, m) {
+  const inp = h('input', { class: 'inp', value: m?.name || '', placeholder: 'p. ej. «antes de cambiar la base de datos» (opcional)', autofocus: true, maxlength: 80 });
+  const save = async () => {
+    const ok = m ? await act('mark_rename', { id, mark: m.id, name: inp.value }) : await act('mark_add', { id, uuid, name: inp.value }, 'Marcador guardado: desde él puedes continuar en una rama cuando quieras');
+    if (ok !== undefined) md_.close();
+  };
+  const md_ = modal({
+    title: m ? 'Renombrar marcador' : 'Respaldar aquí', width: 460,
+    body: [h('div', { class: 'field' }, h('label', null, 'Nombre del marcador'), inp),
+      m ? null : h('div', { class: 'help' }, uuid
+        ? 'Marca este punto de la conversación. Más tarde puedes volver a él y seguir desde ahí en una rama nueva, con el contexto exactamente igual que ahora.'
+        : 'Marca el último mensaje de la conversación. Más tarde puedes volver a este punto y seguir desde ahí en una rama nueva.')],
+    foot: footer(m ? 'Guardar' : 'Guardar marcador', save, { onCancel: () => md_.close() }),
+  });
+  inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); save(); } });
+}
+
+/** Diálogo para crear una rama desde un mensaje. mode: 'continue' (con la respuesta) o 'edit' (antes del mensaje). */
+async function branchModal(sid, uuid, mode) {
+  let info;
+  try { info = await rpc('branch_preview', { id: sid, uuid, mode }); } catch (e) { toast(e.message, 'err'); return; }
+  let files = 'keep', busy = false;
+  const name = h('input', { class: 'inp', placeholder: info.name, spellcheck: false });
+  const canRestore = info.files === 'checkpoint' || info.files === 'current';
+  const opts = [
+    ['keep', 'Dejar los archivos como están', 'La rama trabaja en la misma carpeta, con los archivos tal como están ahora.', true],
+    ['restore', 'Devolver la carpeta a ese punto', info.files === 'current' ? 'Ya están como en ese punto: no hubo mensajes después.' : `Restaura ${shortPath(info.cwd)} a como estaba entonces. Afecta también a la conversación original, que usa la misma carpeta (el estado actual queda guardado para deshacer).`, canRestore],
+    ['worktree', 'Carpeta aislada (worktree) con los archivos de ese punto', 'La rama trabaja en su propia copia del repositorio: ni ella ni la original se pisan.', canRestore],
+  ];
+  const why = { norepo: 'La carpeta no es un repositorio git: los archivos no se pueden restaurar ni aislar.', missing: 'No hay foto de los archivos de ese momento (solo se guardan en repos git y para mensajes enviados desde Orquesta).' }[info.files];
+  const body = h('div', { class: 'vstack' });
+  const render = () => fill(body,
+    h('div', { class: 'help' }, mode === 'edit'
+      ? 'Se crea una conversación nueva con el historial exactamente igual hasta justo antes de este mensaje; el mensaje queda en el cuadro de texto para que lo cambies y lo envíes.'
+      : 'Se crea una conversación nueva con el historial exactamente igual hasta la respuesta a este mensaje. Lo que vino después no existe en la rama.'),
+    info.empty ? h('div', { class: 'help' }, 'Es el primer mensaje: la rama empieza vacía.') : null,
+    h('div', { class: 'ck-quote' }, info.label || '(sin texto)'),
+    h('div', { class: 'help' }, 'La conversación original no cambia y cada rama sigue por su cuenta.'),
+    info.openTurn ? h('div', { class: 'help warn' }, 'Ese turno todavía está en curso: espera a que termine (o interrúmpelo) para ramificar desde ahí.') : null,
+    h('div', { class: 'field' }, h('label', null, 'Archivos'),
+      h('div', { class: 'vstack tight' }, opts.map(([k, label, sub, ok]) => h('button', {
+        class: 'opt block' + (files === k ? ' on' : ''), type: 'button', disabled: !ok, onclick: () => { files = k; render(); },
+      }, h('span', null, label), h('small', null, sub)))),
+      why ? h('div', { class: 'help' }, why) : null),
+    h('div', { class: 'field' }, h('label', null, 'Nombre'), name),
+  );
+  render();
+  const go = async () => {
+    if (busy || info.openTurn) return;
+    busy = true;
+    let r;
+    try { r = await rpc('branch_create', { id: sid, uuid, mode, files, name: name.value.trim() }); } catch (e) { busy = false; toast(e.message, 'err'); return; }
+    m.close();
+    if (r.prefill) S.drafts[r.id] = r.prefill;
+    await select(r.id);
+    if (r.images?.length && S.current === r.id) { S.attach = r.images.map((im, i) => ({ ...im, name: `imagen ${i + 1}` })); renderThumbs(); renderComposerState(); }
+    if (r.prefill && S.view) { S.view.ta.value = r.prefill; S.view.autosize?.(); renderComposerState(); S.view.ta.focus(); }
+    toast(r.note || (mode === 'edit' ? 'Rama creada: edita el mensaje y envíalo' : 'Rama creada: sigue desde aquí'));
+  };
+  const m = modal({ title: mode === 'edit' ? 'Editar y reenviar en una rama' : 'Continuar en una rama nueva', width: 520, body,
+    foot: footer('Crear rama', go, { onCancel: () => m.close() }) });
+}
+
+/** En la cabecera: «rama N de …» o cuántas ramas/marcadores tiene. Clic: panel de ramas. */
+function forkChip(s) {
+  const o = s.opts;
+  if (isAcpAcc(acc(o.account))) return null;
+  const forks = S.history.find((x) => x.id === s.id)?.forks || 0;
+  if (!o.fork && !forks) return null;
+  const label = o.fork ? `rama ${o.fork.n || ''}`.trim() : plural(forks, 'rama');
+  const tip = o.fork ? `Rama de «${histTitle(o.fork.from) || o.fork.from_title}». Clic: ramas y marcadores` : 'Ramas y marcadores de esta conversación';
+  return h('button', { class: 'branch-chip fork-chip' + (P().side === 'branches' ? ' on' : ''), type: 'button', tip, onclick: () => toggleSide('branches') },
+    ic('branch'), h('span', { class: 'ellipsis' }, label));
+}
+
+/** Panel lateral: la conversación original, sus ramas (en árbol) y los marcadores de cada una. */
+async function renderBranches() {
+  const pane = P();
+  const s = session(pane.sid);
+  const v = pane.view;
+  if (!s || !v) return;
+  const body = v.panel.body;
+  if (isAcpAcc(acc(s.opts.account))) { fill(body, h('div', { class: 'sp-pad help' }, ACP_BRANCH)); return; }
+  let tree = null, err = null;
+  try { tree = await rpc('branch_tree', { id: s.id }); } catch (e) { err = e.message; }
+  if (P() !== pane || pane.side !== 'branches') return;
+  const markRow = (n, m) => h('div', { class: 'br-mark' },
+    ic('bookmark'),
+    h('div', { class: 'br-main' },
+      h('div', { class: 'ellipsis' }, m.name || 'Marcador'),
+      h('div', { class: 'help ellipsis' }, `${m.label} · ${ago(m.t)}`)),
+    h('button', { class: 'btn small', type: 'button', tip: 'Crear una rama que continúa desde este marcador', onclick: () => branchModal(n.id, m.uuid, 'continue') }, ic('branch'), 'Continuar'),
+    ib('more', 'Más', (e) => popMenu(e.currentTarget, [
+      { label: 'Renombrar…', icon: 'pencil', run: () => markModal(n.id, m.uuid, m) },
+      { label: 'Quitar el marcador', icon: 'trash', danger: true, run: () => act('mark_delete', { id: n.id, mark: m.id }) },
+    ], { align: 'right' }), 'sm'));
+  const node = (n) => {
+    const f = n.fork;
+    const st = n.open ? n.status : null;
+    const sub = f ? `${f.mode === 'edit' ? 'editó' : 'sigue tras'} «${f.label || '…'}»` : 'conversación original';
+    const extra = [f?.files === 'worktree' || n.worktree ? 'worktree' : null, f?.files === 'restore' ? 'archivos restaurados' : null].filter(Boolean);
+    const el = h('div', { class: 'br-node' + (n.current ? ' cur' : '') + (n.depth ? ' sub' : ''), vars: { '--depth': n.depth, '--c': accColor(n.account) } },
+      h('div', { class: 'br-head', tabindex: '0', role: 'button', onclick: (e) => (n.current ? null : e.ctrlKey ? openInOtherPane(n.id) : select(n.id)),
+        onkeydown: (e) => { if (e.key === 'Enter' && !n.current) select(n.id); } },
+      n.depth ? h('span', { class: 'br-ic' }, ic('branch')) : mark(st, accColor(n.account)),
+      h('div', { class: 'br-main' },
+        h('div', { class: 'br-title ellipsis', tip: n.full !== n.title ? n.full : null }, n.title),
+        h('div', { class: 'help ellipsis', tip: f?.label || '' }, sub, extra.length ? ` · ${extra.join(' · ')}` : '', n.created ? ` · ${ago(n.created)}` : '')),
+      n.current ? h('span', { class: 'badge' }, 'aquí') : st && st !== 'idle' && st !== 'stopped' ? h('span', { class: 'st', vars: { '--c': (STATUS[st] || STATUS.stopped)[1] } }, (STATUS[st] || STATUS.stopped)[0]) : null,
+      n.current ? null : ib('columns', 'Abrir en el otro panel', (e) => { e.stopPropagation(); openInOtherPane(n.id); }, 'sm hover-only')),
+      n.marks.map((m) => markRow(n, m)));
+    return el;
+  };
+  const nodes = tree?.nodes || [];
+  // «Título · rama 2» debajo de «Título» → «Rama 2» (el título completo queda en el aviso)
+  const rootTitle = nodes[0]?.title;
+  for (const n of nodes) {
+    n.full = n.title;
+    if (n.depth && rootTitle && n.title.startsWith(rootTitle + ' · ')) n.title = n.title.slice(rootTitle.length + 3).replace(/^./, (c) => c.toUpperCase());
+  }
+  fill(body,
+    h('div', { class: 'sp-pad vstack tight' },
+      h('div', { class: 'help' }, 'Marca un punto con «Respaldar aquí» o, desde cualquier mensaje (botón ', ic('branch'), '), sigue en una rama nueva con el contexto exactamente igual que entonces. La original no cambia y cada rama continúa por su cuenta.'),
+      h('div', { class: 'hstack' },
+        h('button', { class: 'btn small', type: 'button', onclick: () => markModal(s.id) }, ic('bookmark'), 'Respaldar aquí'),
+        h('div', { class: 'grow' }),
+        h('span', { class: 'help' }, nodes.length > 1 ? plural(nodes.length - 1, 'rama') : ''))),
+    err ? h('div', { class: 'sp-pad help warn' }, err) : null,
+    h('div', { class: 'br-list' }, nodes.map(node)),
+    nodes.length === 1 && !nodes[0].marks.length ? h('div', { class: 'empty' }, 'Todavía no hay ramas ni marcadores.') : null);
 }
 
 // ---- vista previa
@@ -2349,16 +2636,17 @@ function renderToolbar() {
   } else {
     items.push(menuChip('sparkle', MODELS, o.model, (v) => setting({ model: v }), 'Modelo (se cambia en vivo)'));
     items.push(menuChip('zap', EFFORTS, o.effort, (v) => setting({ effort: v }), 'Esfuerzo de razonamiento'));
-    items.push(menuChip('shield', MODES, o.permission_mode || 'manual', (v) => setting({ permission_mode: v }), 'Modo de permisos (se cambia en vivo)',
+    if (!o.inbox) items.push(menuChip('shield', MODES, o.permission_mode || 'manual', (v) => setting({ permission_mode: v }), 'Modo de permisos (se cambia en vivo)',
       { danger: o.permission_mode === 'bypassPermissions', color: 'var(--bad)' }));
   }
-  const mc = mcpChip(s);
+  const mc = o.inbox ? null : mcpChip(s);
   if (mc) items.push(mc);
-  items.push(tchip({
+  if (o.inbox) items.push(tchip({ icon: 'mail', label: S.outbox ? `Por aprobar (${S.outbox})` : 'Mensajes', on: !!S.outbox, tip: 'Solo tiene acceso al correo y a WhatsApp. Clic: ver lo que está por aprobar', onClick: inboxModal }));
+  if (!o.inbox) items.push(tchip({
     icon: 'key', label: 'sudo', on: o.sudo, color: 'var(--bad)', tip: o.sudo ? 'sudo permitido en esta sesión (clic para quitar)' : 'Permitir sudo en esta sesión',
     onClick: () => { if (!o.sudo && !S.sudo) sudoModal(); setting({ sudo: !o.sudo }); },
   }));
-  items.push(tchip({
+  if (!o.inbox) items.push(tchip({
     icon: 'crown', label: 'Jefe', on: o.boss, tip: 'Jefe: puede crear y dirigir sesiones en tus otras cuentas y modelos',
     onClick: () => setting({ boss: !o.boss }),
   }));
@@ -2975,7 +3263,7 @@ function schedulesModal() {
     (S.schedules || []).map((sc) => h('div', { class: 'ck' },
       h('div', { class: 'ck-main' },
         h('div', { class: 'ck-text' }, h('span', { class: 'dot', vars: { '--c': accColor(sc.account) } }), sc.name),
-        h('div', { class: 'help ellipsis' }, `${whenText(sc)} · ${accLabel(sc.account)} · ${base(sc.cwd)}${sc.last_run ? ' · última ' + ago(sc.last_run) : ''}`)),
+        h('div', { class: 'help ellipsis' }, `${whenText(sc)} · ${accLabel(sc.account)} · ${sc.inbox ? 'Mensajes' : base(sc.cwd)}${sc.last_run ? ' · última ' + ago(sc.last_run) : ''}`)),
       h('span', { class: 'switch click' + (sc.enabled ? ' on' : ''), tip: sc.enabled ? 'Activa' : 'Pausada', onclick: async () => {
         const r = await act('schedule_save', { schedule: { ...sc, enabled: !sc.enabled } });
         if (r) { S.schedules = r; render(); }
@@ -2988,12 +3276,12 @@ function schedulesModal() {
   const m = modal({ title: 'Tareas programadas', width: 680, body });
 }
 
-function scheduleEditor(sc) {
+function scheduleEditor(sc, preset) {
   const cur = session(S.current);
   const f = sc ? { ...sc } : {
     id: '', name: '', enabled: true, account: cur?.opts.account || S.defaultAccount || S.accounts[0]?.id || '',
     cwd: cur?.opts.repo || cur?.opts.cwd || S.home, prompt: '', model: S.defaults.model, effort: S.defaults.effort,
-    permission_mode: 'acceptEdits', worktree: false, when: 'daily', time: '09:00', every: 60,
+    permission_mode: 'acceptEdits', worktree: false, when: 'daily', time: '09:00', every: 60, ...preset,
   };
   const body = h('div', { class: 'vstack' });
   const name = h('input', { class: 'inp', value: f.name, placeholder: 'p. ej. Tests nocturnos', oninput: (e) => { f.name = e.target.value; } });
@@ -3003,10 +3291,10 @@ function scheduleEditor(sc) {
     const a = acc(f.account);
     fill(body,
       h('div', { class: 'field' }, h('label', null, 'Nombre'), name),
-      h('div', { class: 'field' }, h('label', null, 'Cuenta'), h('div', { class: 'seg' }, S.accounts.map((x) => h('button', {
+      h('div', { class: 'field' }, h('label', null, 'Cuenta'), h('div', { class: 'seg' }, S.accounts.filter((x) => !f.inbox || !isAcpAcc(x)).map((x) => h('button', {
         class: 'opt' + (f.account === x.id ? ' on' : ''), type: 'button', vars: { '--c': x.color }, onclick: () => { f.account = x.id; render(); },
       }, h('span', { class: 'dot', vars: { '--c': x.color } }), x.label)))),
-      h('div', { class: 'field' }, h('label', null, 'Carpeta'), h('div', { class: 'hstack nowrap' }, cwd,
+      f.inbox ? null : h('div', { class: 'field' }, h('label', null, 'Carpeta'), h('div', { class: 'hstack nowrap' }, cwd,
         h('button', { class: 'btn', type: 'button', onclick: async () => { const p = await window.orq?.pickFolder?.(f.cwd); if (p) { f.cwd = p; cwd.value = p; } } }, ic('folderOpen'), 'Elegir…'))),
       h('div', { class: 'field' }, h('label', null, 'Instrucción'), prompt),
       h('div', { class: 'field' }, h('label', null, 'Cuándo'), h('div', { class: 'hstack' },
@@ -3019,10 +3307,10 @@ function scheduleEditor(sc) {
       a && !isAcpAcc(a) ? h('div', { class: 'grid2' },
         h('div', { class: 'field' }, h('label', null, 'Modelo'), dropdown(MODELS, f.model, (v) => { f.model = v; render(); }, { icon: 'sparkle' })),
         h('div', { class: 'field' }, h('label', null, 'Esfuerzo'), dropdown(EFFORTS, f.effort, (v) => { f.effort = v; render(); }, { icon: 'zap' })),
-        h('div', { class: 'field' }, h('label', null, 'Permisos'), dropdown(MODES, f.permission_mode, (v) => { f.permission_mode = v; render(); }, { icon: 'shield' }))) : null,
+        f.inbox ? null : h('div', { class: 'field' }, h('label', null, 'Permisos'), dropdown(MODES, f.permission_mode, (v) => { f.permission_mode = v; render(); }, { icon: 'shield' }))) : null,
       a?.auth === 'opencode' ? h('div', { class: 'field' }, h('label', null, 'Modelo'), selectBtn([['', 'Por defecto de opencode'], ...S.ocModels.map((x) => [x, x])], f.model, (v) => { f.model = v; render(); }, 'sparkle')) : null,
-      h('div', { class: 'help' }, 'Sin nadie que apruebe permisos, conviene «Aceptar ediciones» o «Automático».'),
-      toggleRow('Aislar en un worktree', f.worktree, (x) => { f.worktree = x; render(); }, 'Cada ejecución en su propia rama (solo repos git)'),
+      h('div', { class: 'help' }, f.inbox ? 'Lee tu correo y WhatsApp a la hora indicada. Si redacta respuestas, quedan por aprobar en Mensajes.' : 'Sin nadie que apruebe permisos, conviene «Aceptar ediciones» o «Automático».'),
+      f.inbox ? null : toggleRow('Aislar en un worktree', f.worktree, (x) => { f.worktree = x; render(); }, 'Cada ejecución en su propia rama (solo repos git)'),
       toggleRow('Activa', f.enabled, (x) => { f.enabled = x; render(); }));
   };
   render();
@@ -3155,6 +3443,173 @@ function denyModal(sid, req) {
   const m = modal({ title: 'Rechazar', body: [h('div', { class: 'help' }, '¿Por qué? (opcional)'), reason], foot: footer('Rechazar', ok, { danger: true, onCancel: () => m.close() }) });
 }
 
+// ================================================================ mensajes (correo y WhatsApp)
+
+const CH = { correo: { name: 'Correo', app: 'Thunderbird', icon: 'mail' }, whatsapp: { name: 'WhatsApp', app: 'ZapZap', icon: 'message' } };
+const CH_ST = {
+  ok: ['ok', 'Conectado'], sleep: ['ok', 'Listo'], loading: ['warn', 'Abriendo…'], restart: ['warn', 'Hay que reabrirlo'], login: ['warn', 'Falta vincular'],
+  setup: ['off', 'Sin conectar'], off: ['off', 'Sin conectar'], changed: ['bad', 'Necesita actualización'], error: ['bad', 'Con error'],
+};
+const ASK_SUMMARY = 'Resume lo que tengo sin leer de los últimos días en el correo y en WhatsApp: primero lo que necesita respuesta mía o tiene fecha, después lo demás muy breve.';
+const ASK_REPLY = 'Revisa lo que tengo sin leer de los últimos días en el correo y en WhatsApp y prepara una respuesta para cada mensaje que la necesite. Si para alguno falta una decisión mía, pregúntamela. Al final dime cuáles dejaste sin responder y por qué.';
+
+function inboxModal() {
+  let st = null, showDone = false, busy = {};
+  const edits = {}; // lo que se está escribiendo no se pierde al llegar novedades
+  const body = h('div', { class: 'vstack inbox' }, h('div', { class: 'empty' }, 'Comprobando conexiones…'));
+  const load = async () => {
+    const r = await act('inbox_state', {});
+    if (!r || !m.el.isConnected) return;
+    st = r;
+    render();
+  };
+  const go = async (prompt) => { const id = await act('inbox_start', { prompt }); if (id) { m.close(); select(id); } };
+  const save = async (patch) => { const r = await act('inbox_save', { settings: { ...st.settings, ...patch } }); if (r) { st.settings = r; load(); } };
+  const connect = async (k) => {
+    busy[k] = true; render();
+    const r = await act('inbox_connect', { channel: k }, `${CH[k].name} conectado`);
+    busy[k] = false; render();
+    if (r) load();
+  };
+  const wake = async (k) => { busy[k] = true; render(); await act('inbox_open', { channel: k }); busy[k] = false; load(); };
+  const card = (k) => {
+    const c = st[k], [cls, label] = CH_ST[c.state] || CH_ST.error;
+    const on = c.on && c.state !== 'setup';
+    return h('div', { class: 'mcp-card ch' },
+      h('div', { class: 'hstack nowrap' }, ic(CH[k].icon), h('b', null, CH[k].name), h('span', { class: 'help' }, `con ${CH[k].app}`), h('div', { class: 'grow' }),
+        h('span', { class: 'stt ' + cls }, busy[k] ? 'Trabajando…' : label)),
+      h('div', { class: 'help' }, c.detail),
+      h('div', { class: 'hstack' },
+        !on ? h('button', { class: 'btn small primary', type: 'button', disabled: !!busy[k], onclick: () => connect(k) }, ic('plug'), c.on ? 'Completar conexión' : 'Conectar') : null,
+        on && c.state !== 'ok' ? h('button', { class: 'btn small', type: 'button', disabled: !!busy[k], onclick: () => wake(k) }, ic('refresh'), 'Probar ahora') : null,
+        c.on ? h('button', { class: 'btn small ghost', type: 'button', onclick: () => save({ [k === 'correo' ? 'mail' : 'whatsapp']: false }) }, 'Desconectar') : null));
+  };
+  const send = async (list) => {
+    if (await act('inbox_send', { items: list.map((i) => ({ id: i.id, text: edits[i.id] ?? i.text })) })) { list.forEach((i) => delete edits[i.id]); load(); }
+  };
+  const item = (i) => {
+    const sending = i.status === 'sending';
+    const ta = h('textarea', { class: 'inp', value: edits[i.id] ?? i.text, disabled: sending, 'data-item': i.id, 'aria-label': `Mensaje para ${i.title}`, oninput: (e) => { edits[i.id] = e.target.value; grow(e.target); } });
+    setTimeout(() => grow(ta));
+    const all = [...i.to, ...i.cc.map((x) => `cc: ${x}`)].join(', ');
+    return h('div', { class: 'mcp-card out' },
+      h('div', { class: 'hstack nowrap' }, ic(CH[i.channel].icon), h('b', { class: 'ellipsis', tip: all || i.title }, i.channel === 'correo' ? `Para: ${all}` : i.title), h('div', { class: 'grow' }),
+        h('span', { class: 'help nowrap' }, ago(i.created))),
+      i.subject ? h('div', { class: 'help ellipsis' }, i.subject) : null,
+      i.context ? h('details', null, h('summary', { class: 'help' }, i.kind === 'new' ? 'Detalles' : 'Lo que se responde'), h('div', { class: 'ck-quote' }, i.context)) : null,
+      ta,
+      i.warn ? h('div', { class: 'help warn' }, ic('alert'), ' ', i.warn) : null,
+      i.error ? h('div', { class: 'help bad' }, ic('alert'), ' ', i.error) : null,
+      h('div', { class: 'hstack' },
+        h('button', { class: 'btn small primary', type: 'button', disabled: sending, onclick: () => send([i]) }, ic('arrowUp'), sending ? 'Enviando…' : i.status === 'pending' ? 'Enviar' : 'Reintentar'),
+        h('button', { class: 'btn small ghost', type: 'button', disabled: sending, onclick: async () => { if (await act('inbox_discard', { id: i.id })) load(); } }, 'Descartar'),
+        i.sid ? h('button', { class: 'link-btn', type: 'button', onclick: () => { m.close(); select(i.sid); } }, 'Ver conversación') : null));
+  };
+  const grow = (t) => { t.style.height = 'auto'; t.style.height = Math.min(260, t.scrollHeight + 2) + 'px'; };
+  const render = () => {
+    if (!st) return;
+    const foc = document.activeElement?.dataset?.item, pos = foc ? document.activeElement.selectionStart : 0;
+    const top = m.el.querySelector('.modal-body').scrollTop;
+    const open = st.items.filter((i) => ['pending', 'sending', 'error', 'unsure'].includes(i.status));
+    const done = st.items.filter((i) => ['sent', 'discarded'].includes(i.status));
+    const ready = open.filter((i) => i.status === 'pending' && !i.warn); // las que llevan advertencia se aprueban una a una
+    const any = st.settings.mail || st.settings.whatsapp;
+    const s = st.settings;
+    const claude = S.accounts.filter((a) => !isAcpAcc(a));
+    fill(body,
+      h('div', { class: 'grid2' }, card('correo'), card('whatsapp')),
+      any ? h('div', { class: 'hstack' },
+        h('button', { class: 'btn small', type: 'button', onclick: () => go(ASK_SUMMARY) }, ic('list'), 'Resumir lo no leído'),
+        h('button', { class: 'btn small', type: 'button', onclick: () => go(ASK_REPLY) }, ic('pencil'), 'Preparar respuestas a todo'),
+        h('button', { class: 'btn small', type: 'button', onclick: () => go('') }, ic('plus'), 'Conversación nueva'),
+        h('button', { class: 'btn small ghost', type: 'button', onclick: () => { m.close(); scheduleEditor(null, { inbox: true, name: 'Resumen de mensajes', prompt: ASK_SUMMARY, account: st.account || S.defaultAccount }); } }, ic('clock'), 'Resumen automático…')) : null,
+      any || open.length ? h('section', { class: 'set-sec' },
+        h('div', { class: 'hstack' }, h('h3', null, `Por aprobar${open.length ? ` (${open.length})` : ''}`), h('div', { class: 'grow' }),
+          ready.length > 1 ? h('button', { class: 'btn small', type: 'button', onclick: () => confirmModal(`Enviar ${ready.length} mensajes`, `Se enviarán a: ${ready.map((i) => i.title).join(', ')}.`, 'Enviar todo', () => send(ready)) }, `Enviar todo (${ready.length})`) : null),
+        open.length ? open.map(item) : h('div', { class: 'help' }, 'Aquí aparecen las respuestas que redacta Claude. Nada sale sin que lo apruebes, y puedes editarlas antes.')) : null,
+      done.length ? h('section', { class: 'set-sec' },
+        h('button', { class: 'link-btn', type: 'button', style: 'align-self:flex-start', onclick: () => { showDone = !showDone; render(); } }, ic(showDone ? 'chevD' : 'chevR'), `Anteriores (${done.length})`),
+        showDone ? done.slice(0, 40).map((i) => h('div', { class: 'ck' }, ic(CH[i.channel].icon), h('div', { class: 'ck-main' },
+          h('div', { class: 'ck-text' }, i.title), h('div', { class: 'help ellipsis' }, `${i.status === 'sent' ? (i.auto ? 'enviado automáticamente' : 'enviado') : 'descartado'} · ${ago(i.done || i.created)} · ${i.text}`)))) : null) : null,
+      any ? h('section', { class: 'set-sec' },
+        h('h3', null, 'Preferencias'),
+        s.mail ? toggleRow('Enviar las respuestas de correo sin preguntar', s.mail_auto, (v) => save({ mail_auto: v }), 'Solo respuestas. Los correos nuevos y las que irían a una dirección distinta del remitente siempre esperan tu aprobación.') : null,
+        s.whatsapp ? toggleRow('Enviar las respuestas de WhatsApp sin preguntar', s.whatsapp_auto, (v) => save({ whatsapp_auto: v }), 'Claude puede equivocarse o ser engañado por lo que le escriban; con esto activado no podrás frenarlo antes.') : null,
+        h('div', { class: 'hstack' },
+          claude.length > 1 ? [h('span', { class: 'lbl2' }, 'Cuenta'), dropdown(claude.map((a) => [a.id, a.label]), st.account, (v) => save({ account: v }), { icon: 'users' })] : null,
+          h('span', { class: 'lbl2' }, 'Modelo'), dropdown([['', 'El predeterminado'], ...MODELS], s.model, (v) => save({ model: v }), { icon: 'sparkle' }))) : null,
+      h('div', { class: 'help' }, 'Estas conversaciones solo tienen acceso a tus mensajes: sin archivos, terminal, internet ni otros servidores. Lo que leen se procesa con tu cuenta de Claude. ',
+        'WhatsApp no permite oficialmente automatizar cuentas personales: con uso normal el riesgo es bajo, pero podría restringir la tuya. Evita los envíos masivos.'));
+    m.el.querySelector('.modal-body').scrollTop = top;
+    if (foc) { const t = body.querySelector(`[data-item="${foc}"]`); if (t && !t.disabled) { t.focus(); t.setSelectionRange(pos, pos); } }
+  };
+  const m = modal({ title: 'Mensajes', width: 760, body, onClose: () => { S.inboxLoad = null; } });
+  S.inboxLoad = load;
+  load();
+}
+
+// ================================================================ diagnóstico
+
+const DG = { ok: ['ok', 'check'], warn: ['warn', 'alert'], fail: ['bad', 'x'], off: ['off', 'more'] };
+function diagModal() {
+  let res = null, running = false, total = 0;
+  let got = {};
+  const body = h('div', { class: 'vstack' });
+  const list = () => (running ? Object.values(got) : res?.checks || []);
+  const report = () => list().map((c) => `[${c.status}] ${c.group} · ${c.name}: ${c.detail}${c.fix ? ` → ${c.fix}` : ''}`).join('\n');
+  const doAct = (c) => {
+    if (c.act === 'login') { m.close(); loginModal(acc(c.id.replace('cuenta:', ''))); }
+    else if (c.act === 'inbox') { m.close(); inboxModal(); }
+  };
+  const run = async (deep) => {
+    running = true; got = {}; total = 0; render();
+    const r = await act('diag', { deep });
+    running = false;
+    if (r) res = S.diag = r;
+    render(); scheduleSide();
+  };
+  const render = () => {
+    const l = list(), bad = l.filter((c) => c.status === 'fail').length, warn = l.filter((c) => c.status === 'warn').length;
+    const groups = [...new Set(l.map((c) => c.group))];
+    const head = running ? ['info', `Revisando… ${l.length}${total ? ` de ${total}` : ''}`]
+      : !res ? ['off', 'Aún no se ha revisado']
+        : bad ? ['bad', `${bad} ${bad === 1 ? 'cosa no funciona' : 'cosas no funcionan'}${warn ? ` y ${plural(warn, 'aviso')}` : ''}`]
+          : warn ? ['warn', `Funciona, con ${plural(warn, 'aviso')}`] : ['ok', 'Todo funciona'];
+    fill(body,
+      h('div', { class: 'dg-head' },
+        h('div', null, h('div', { class: 'dg-sum stt ' + head[0] }, head[1]),
+          h('div', { class: 'help' }, !running && res ? `${res.deep ? 'Prueba completa' : 'Revisión rápida'} ${ago(res.at)}` : 'Se revisa sola una vez al día y cuando se actualiza algún programa')),
+        h('div', { class: 'grow' }),
+        h('button', { class: 'btn small', type: 'button', disabled: running, onclick: () => run(false) }, ic('refresh'), 'Revisar'),
+        h('button', { class: 'btn small', type: 'button', disabled: running, tip: 'Además manda un mensaje mínimo con cada cuenta de Claude y abre Thunderbird y ZapZap para leer de verdad (no envía nada)', onclick: () => run(true) }, 'Prueba completa')),
+      groups.map((g) => {
+        const rows = l.filter((c) => c.group === g).sort((a, b) => a.name.localeCompare(b.name));
+        return h('section', { class: 'dg-group' }, h('h3', null, g), rows.map((c) => {
+          const [cls, icon] = DG[c.status] || DG.fail;
+          return h('div', { class: 'dg-row' }, h('span', { class: 'dg-ic ' + cls }, ic(icon)),
+            h('div', { class: 'ck-main' }, h('div', null, h('span', { class: 'dg-name' }, c.name), ' ', h('span', { class: 'help' }, c.detail)),
+              c.fix ? h('div', { class: 'help' }, '→ ', c.fix) : null,
+              c.broke && c.status === 'fail' ? h('div', { class: 'help bad' }, `Antes funcionaba; falla desde ${ago(c.since)}`) : null),
+            c.act && c.status !== 'ok' && !running ? h('button', { class: 'btn small', type: 'button', onclick: () => doAct(c) }, c.act === 'login' ? 'Iniciar sesión' : 'Abrir Mensajes') : null);
+        }));
+      }),
+      l.length && !running ? h('div', { class: 'hstack' }, h('button', { class: 'btn small ghost', type: 'button', onclick: () => copy(report(), 'Informe copiado') }, ic('copy'), 'Copiar informe')) : null);
+  };
+  const m = modal({ title: 'Diagnóstico', width: 700, body, onClose: () => { S.diagEvent = null; } });
+  S.diagEvent = (e) => {
+    if (e.state === 'start') { running = true; got = {}; total = e.total; }
+    if (e.state === 'one') got[e.check.id] = e.check;
+    if (e.state === 'done') { running = false; res = e.result; }
+    render();
+  };
+  render();
+  rpc('diag_last').then((r) => {
+    if (running) return;
+    res = r;
+    if (r?.checks) render(); else run(false);
+  }).catch(() => {});
+}
+
 function settingsModal() {
   const d = { ...S.defaults };
   const body = h('div', { class: 'vstack' });
@@ -3188,7 +3643,9 @@ function settingsModal() {
       h('div', { class: 'hstack' },
         h('button', { class: 'btn small', type: 'button', onclick: () => { m.close(); mcpModal(); } }, ic('plug'), `Servidores MCP (${(S.mcpServers || []).length})`),
         h('button', { class: 'btn small', type: 'button', onclick: () => { m.close(); promptsModal(); } }, ic('bookmark'), `Prompts (${(S.prompts || []).length})`),
-        h('button', { class: 'btn small', type: 'button', onclick: () => { m.close(); schedulesModal(); } }, ic('clock'), `Tareas programadas (${(S.schedules || []).length})`))),
+        h('button', { class: 'btn small', type: 'button', onclick: () => { m.close(); schedulesModal(); } }, ic('clock'), `Tareas programadas (${(S.schedules || []).length})`),
+        h('button', { class: 'btn small', type: 'button', onclick: () => { m.close(); inboxModal(); } }, ic('mail'), 'Mensajes'),
+        h('button', { class: 'btn small', type: 'button', onclick: () => { m.close(); diagModal(); } }, ic('activity'), 'Diagnóstico'))),
     sec('Al cerrar la ventana con sesiones abiertas',
       h('div', { class: 'seg' }, [['ask', 'Preguntar'], ['background', 'Dejarlas en segundo plano'], ['quit', 'Detenerlas']].map(([k, l]) =>
         h('button', { class: 'opt' + (S.closeMode === k ? ' on' : ''), type: 'button', onclick: () => { window.__orqSetCloseMode(k); render(); } }, l))),
@@ -3307,10 +3764,71 @@ function accountModal(a) {
   };
   const left = isNew ? null : [
     h('button', { class: 'btn small', onclick: () => verify(a.id) }, 'Verificar'),
+    isAcpAcc(a) ? null : h('button', { class: 'btn small', onclick: () => { m.close(); loginModal(a); } }, ic('key'), 'Iniciar sesión'),
     a.isDefault || isAcpAcc(a) ? null : h('button', { class: 'btn small', onclick: async () => { await act('account_default', { id: a.id }, 'Ahora es la cuenta principal'); } }, '★ Principal'),
     h('button', { class: 'btn small danger', onclick: () => { m.close(); confirmModal('Quitar cuenta', `¿Quitar «${a.label}» de Orquesta? No se borran conversaciones; el token guardado por Orquesta sí.`, 'Quitar', () => act('account_delete', { id: a.id })); } }, 'Quitar'),
   ];
   const m = modal({ title: isNew ? 'Añadir cuenta' : 'Editar cuenta', width: 560, body, foot: footer(isNew ? 'Añadir' : 'Guardar', save, { left, onCancel: () => m.close() }) });
+}
+
+/**
+ * Volver a iniciar sesión en una cuenta de Claude sin salir de Orquesta: el núcleo ejecuta
+ * `claude auth login` (o `claude setup-token` si la cuenta usa token) en una terminal integrada.
+ * Al terminar guarda el token, verifica la cuenta y avisa con el evento «login».
+ */
+async function loginModal(a) {
+  const token = a.auth === 'token';
+  const t = { id: null, el: h('div', { class: 'tview' }) };
+  let link = null;
+  const linkBox = h('div', { class: 'hstack login-link' });
+  const status = h('div', { class: 'help' }, 'Iniciando…');
+  const tokInp = h('input', { class: 'inp mono', type: 'password', placeholder: 'sk-ant-oat01-…' });
+  const paste = !token ? null : h('div', { class: 'field' }, h('label', null, '¿No se guardó solo? Pega aquí el token que apareció'),
+    h('div', { class: 'hstack' }, tokInp, h('button', { class: 'btn small', type: 'button', onclick: async () => {
+      if (!tokInp.value.trim()) return;
+      if (await act('account_token', { id: a.id, token: tokInp.value }, 'Token guardado')) { m.close(); verify(a.id); }
+    } }, 'Guardar')));
+  const renderLink = () => fill(linkBox, link ? [
+    h('button', { class: 'btn small primary', type: 'button', onclick: () => window.open(link, '_blank') }, ic('globe'), 'Abrir la página de inicio de sesión'),
+    h('button', { class: 'btn small', type: 'button', onclick: () => copy(link, 'Enlace copiado') }, ic('copy'), 'Copiar enlace')] : []);
+  const body = h('div', { class: 'vstack' },
+    h('div', { class: 'help' }, token
+      ? 'Se ejecuta claude setup-token: inicia sesión en el navegador con la cuenta «' + a.label + '». Si te da un código, pégalo en la terminal. Al terminar, Orquesta guarda el token nuevo.'
+      : 'Se ejecuta claude auth login para «' + a.label + '»' + (a.email ? ` (${a.email})` : '') + '. Inicia sesión en el navegador; si te da un código, pégalo en la terminal (Ctrl+Shift+V).'),
+    linkBox,
+    h('div', { class: 'login-term' }, t.el),
+    status, paste);
+  const dispose = () => {
+    S.loginDone = null; S.loginTerms = null;
+    try { t.ws?.close(); t.ro?.disconnect(); t.term?.dispose(); } catch {}
+  };
+  const m = modal({
+    title: 'Iniciar sesión · ' + a.label, width: 760, body,
+    foot: footer('Cerrar', () => m.close(), { cancel: null }),
+    onClose: () => { if (t.id) rpc('term_kill', { id: t.id }).catch(() => {}); dispose(); },
+  });
+  const res = await act('account_login', { id: a.id, cols: 96, rows: 18 });
+  if (!res) { m.close(); return; }
+  Object.assign(t, { id: res.id, alive: true });
+  link = res.link; renderLink();
+  status.textContent = 'Esperando a que termines en el navegador…';
+  S.loginTerms = async (owner) => {
+    if (owner !== 'login:' + a.id) return;
+    const list = await rpc('term_list', { owner }).catch(() => []);
+    const x = list.find((y) => y.id === t.id);
+    if (!x) return;
+    t.alive = x.alive;
+    if (x.link && x.link !== link) { link = x.link; renderLink(); }
+    if (!x.alive) status.textContent = 'Comprobando la cuenta…';
+  };
+  S.loginDone = (ev) => {
+    if (ev.account !== a.id) return;
+    if (ev.ok) { toast(`«${a.label}» vuelve a tener sesión`); m.close(); reloadAccounts(); return; }
+    status.className = 'help warn';
+    status.textContent = 'No se pudo: ' + (ev.error || 'error') + '.';
+    fill(linkBox, h('button', { class: 'btn small', type: 'button', onclick: () => { m.close(); loginModal(a); } }, ic('refresh'), 'Reintentar'));
+  };
+  attachTerm(t);
 }
 
 async function verify(id) {
@@ -3324,7 +3842,8 @@ function confirmModal(title, text, okLabel, onOk) {
 
 function deleteConvModal(it) {
   const acp = isAcpAcc(acc(it.account));
-  let withKids = true;
+  let withKids = true, withForks = false;
+  const forks = it.forks ?? S.history.find((x) => x.id === it.id)?.forks ?? 0;
   const body = h('div', { class: 'vstack' });
   const render = () => fill(body, 
     h('div', { class: 'strong' }, `«${it.name || it.title}»`),
@@ -3333,6 +3852,9 @@ function deleteConvModal(it) {
       : 'Se mueve a la papelera del sistema: puedes recuperarla desde ahí.'),
     busyStatus(session(it.id)?.status) ? h('div', { class: 'help warn' }, 'Está trabajando: se detendrá.') : null,
     it.children ? toggleRow(`Eliminar también ${it.children === 1 ? 'la tarea' : `las ${it.children} tareas`} que creó`, withKids, (v) => { withKids = v; render(); }) : null,
+    forks ? toggleRow(`Eliminar también ${forks === 1 ? 'su rama' : `sus ${forks} ramas`} (y las ramas de estas)`, withForks, (v) => { withForks = v; render(); },
+      withForks ? 'Se borran todas las conversaciones que salieron de esta.'
+        : `Las ramas se conservan (cada una tiene su propia copia del historial) y ${it.fork?.from ? `pasan a colgar de «${histTitle(it.fork.from) || it.fork.from_title}»` : 'quedan como conversaciones independientes'}.`) : null,
   );
   render();
   const m = modal({
@@ -3340,7 +3862,7 @@ function deleteConvModal(it) {
     foot: footer('Eliminar', async () => {
       m.close();
       const pane = S.panes.findIndex((p) => p.sid === it.id);
-      if (await act('delete_conv', { id: it.id, withChildren: withKids }, acp ? 'Conversación eliminada' : 'Conversación enviada a la papelera')) {
+      if (await act('delete_conv', { id: it.id, withChildren: withKids, withBranches: withForks }, acp ? 'Conversación eliminada' : 'Conversación enviada a la papelera')) {
         S.history = S.history.filter((x) => x.id !== it.id);
         S.sessions = S.sessions.filter((x) => x.id !== it.id);
         if (S.current === it.id) { S.current = null; renderMain(); }
@@ -3680,6 +4202,8 @@ function palette() {
     cur ? { label: 'Archivos del proyecto', icon: 'folder', desc: 'Ctrl E', run: () => toggleSide('files', true) } : null,
     cur ? { label: 'Panel de cambios (git)', icon: 'git', desc: 'Ctrl G', run: () => toggleSide('git', true) } : null,
     cur ? { label: 'Puntos de restauración', icon: 'history', run: () => toggleSide('ckpt', true) } : null,
+    cur ? { label: 'Ramas y marcadores de esta conversación', icon: 'branch', run: () => toggleSide('branches', true) } : null,
+    cur && !isAcpAcc(acc(cur.opts.account)) ? { label: 'Respaldar aquí (marcador en el último mensaje)', icon: 'bookmark', run: () => markModal(cur.id) } : null,
     cur ? { label: 'Vista previa web', icon: 'globe', desc: 'Ctrl B', run: () => toggleSide('preview', true) } : null,
     cur ? { label: 'Terminal integrada', icon: 'terminal', desc: 'Ctrl T', run: () => toggleTerm(true) } : null,
     { label: S.panes.length > 1 ? 'Unir la vista (un solo panel)' : 'Dividir la vista en dos', icon: 'columns', desc: 'Ctrl D', run: () => toggleSplit() },
@@ -3693,6 +4217,8 @@ function palette() {
     { label: 'Conectar proveedores (OpenCode)', icon: 'plug', run: providersModal },
     { label: 'Ajustes', icon: 'sliders', run: settingsModal },
     ...THEMES.map(([k, l, icon]) => ({ label: 'Tema: ' + l.toLowerCase(), icon, desc: themePref === k ? 'actual' : '', run: () => setTheme(k) })),
+    { label: 'Mensajes (correo y WhatsApp)', icon: 'mail', run: inboxModal },
+    { label: 'Diagnóstico: comprobar que todo funcione', icon: 'activity', run: diagModal },
     { label: 'Servidores MCP', icon: 'plug', run: mcpModal },
     { label: 'Prompts guardados', icon: 'bookmark', run: promptsModal },
     { label: 'Tareas programadas', icon: 'clock', run: schedulesModal },
@@ -3777,4 +4303,4 @@ renderMain();
 connect();
 
 // Ganchos de depuración (consola de desarrollo / pruebas automáticas).
-window.__orq = { S, select, newSessionModal, accountModal, settingsModal, providersModal, sudoModal, rpc, toast };
+window.__orq = { S, select, newSessionModal, accountModal, settingsModal, providersModal, sudoModal, inboxModal, diagModal, rpc, toast };

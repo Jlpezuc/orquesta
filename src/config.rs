@@ -56,6 +56,8 @@ pub struct Config {
     pub schedules: Vec<Schedule>,
     /// Acceso desde otras apps del usuario (Puente…) por la API local.
     pub remote: Remote,
+    /// Correo y WhatsApp (panel Mensajes).
+    pub inbox: crate::inbox::Settings,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -106,6 +108,8 @@ pub struct Schedule {
     pub effort: String,
     pub permission_mode: String,
     pub worktree: bool,
+    /// Conversación de «Mensajes» (correo y WhatsApp) en vez de una de trabajo.
+    pub inbox: bool,
     /// "daily" | "weekdays" | "hourly" | "interval"
     pub when: String,
     /// "HH:MM" para daily/weekdays; minuto ("MM") para hourly.
@@ -131,6 +135,7 @@ impl Default for Config {
             prompts: vec![],
             schedules: vec![],
             remote: Remote::default(),
+            inbox: Default::default(),
         }
     }
 }
@@ -321,26 +326,36 @@ impl Account {
         }
     }
 
-    /// Prepara el entorno del proceso `claude` para esta cuenta.
-    pub fn apply_env(&self, cmd: &mut tokio::process::Command) -> Result<()> {
-        for k in [
-            "CLAUDECODE",
-            "CLAUDE_CODE_ENTRYPOINT",
-            "CLAUDE_CODE_OAUTH_TOKEN",
-            "CLAUDE_CONFIG_DIR",
-            "CLAUDE_CODE_SSE_PORT",
-            "ANTHROPIC_API_KEY",
-        ] {
-            cmd.env_remove(k);
-        }
+    /// Variables que se quitan siempre del entorno de `claude` (las hereda Orquesta si corre dentro de otra sesión).
+    pub const CLEAR_ENV: &'static [&'static str] = &[
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CONFIG_DIR",
+        "CLAUDE_CODE_SSE_PORT",
+        "ANTHROPIC_API_KEY",
+    ];
+
+    /// Variables que identifican a esta cuenta ante `claude` (token o carpeta de configuración).
+    pub fn env_vars(&self) -> Result<Vec<(String, String)>> {
+        let mut v = vec![];
         if let Some(f) = &self.token_file {
             let tok = std::fs::read_to_string(expand(f))
                 .with_context(|| format!("no se pudo leer el token de la cuenta {}", self.label))?;
-            cmd.env("CLAUDE_CODE_OAUTH_TOKEN", tok.trim());
+            v.push(("CLAUDE_CODE_OAUTH_TOKEN".into(), tok.trim().to_string()));
         }
         if let Some(d) = &self.config_dir {
-            cmd.env("CLAUDE_CONFIG_DIR", expand(d));
+            v.push(("CLAUDE_CONFIG_DIR".into(), expand(d).to_string_lossy().to_string()));
         }
+        Ok(v)
+    }
+
+    /// Prepara el entorno del proceso `claude` para esta cuenta.
+    pub fn apply_env(&self, cmd: &mut tokio::process::Command) -> Result<()> {
+        for k in Self::CLEAR_ENV {
+            cmd.env_remove(k);
+        }
+        cmd.envs(self.env_vars()?);
         Ok(())
     }
 }

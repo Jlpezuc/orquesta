@@ -58,6 +58,10 @@ pub struct HistRow {
     pub name: Option<String>,
     /// Cuántas sesiones creó esta conversación (si es jefe).
     pub children: usize,
+    /// Si es una rama: de dónde salió.
+    pub fork: Option<crate::branch::Fork>,
+    /// Cuántas ramas salieron de ella.
+    pub forks: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -165,6 +169,16 @@ impl App {
         Ok(changed)
     }
 
+    /// Guarda un token nuevo (p. ej. el que sacó `claude setup-token` al volver a iniciar sesión).
+    pub fn replace_token(&self, id: &str, token: &str) -> Result<()> {
+        let path = store_token(id, token)?;
+        let mut cfg = self.cfg.write().unwrap();
+        let acc = cfg.accounts.iter_mut().find(|a| a.id == id).ok_or_else(|| anyhow!("no existe"))?;
+        acc.token_file = Some(path);
+        cfg.save()?;
+        Ok(())
+    }
+
     pub fn set_default_account(&self, id: &str) -> Result<()> {
         let mut cfg = self.cfg.write().unwrap();
         cfg.default_account = Some(id.to_string());
@@ -214,7 +228,7 @@ impl App {
     pub fn opts_from(&self, b: &Value) -> SessionOpts {
         let cfg = self.cfg.read().unwrap();
         let s = |k: &str| b.get(k).and_then(|x| x.as_str()).filter(|x| !x.is_empty()).map(String::from);
-        SessionOpts {
+        let mut o = SessionOpts {
             account: s("account").or(cfg.default_account.clone()).unwrap_or_default(),
             cwd: s("cwd").unwrap_or_else(|| config::home().to_string_lossy().to_string()),
             model: s("model").unwrap_or(cfg.defaults.model.clone()),
@@ -233,8 +247,13 @@ impl App {
             engine_id: None,
             want_worktree: b["worktree"].as_bool().unwrap_or(false),
             mcp: b["mcp"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()),
+            inbox: b["inbox"].as_bool().unwrap_or(false),
             ..Default::default()
+        };
+        if o.inbox {
+            crate::inbox::harden(&mut o);
         }
+        o
     }
 
     /// Refresca conversaciones de las cuentas ACP y los modelos de opencode (bloqueante).
@@ -407,9 +426,12 @@ impl App {
                     Some(a) => self.guess_account(&it.id, None).or(Some(a.clone())),
                     None => self.guess_account(&it.id, it.org.as_deref()),
                 };
-                let name = meta.get(by_engine.get(&it.id).unwrap_or(&it.id)).and_then(|m| m.name.clone());
+                let m = meta.get(by_engine.get(&it.id).unwrap_or(&it.id));
+                let name = m.and_then(|m| m.name.clone());
+                let fork = m.and_then(|m| m.fork.clone());
                 let children = child_count(&it.id);
-                HistRow { item: it, account, name, children }
+                let forks = meta.values().filter(|o| o.fork.as_ref().is_some_and(|f| f.from == it.id)).count();
+                HistRow { item: it, account, name, children, fork, forks }
             })
             .collect()
     }
@@ -460,8 +482,15 @@ impl App {
     }
 
     /// Borra una conversación (y opcionalmente las que creó). Claude: a la papelera.
-    /// OpenCode/Codex: con su propio comando de borrado (definitivo).
+    /// OpenCode/Codex: con su propio comando de borrado (definitivo). Sus ramas se conservan.
     pub fn delete_conversation(self: &Arc<Self>, id: &str, with_children: bool) -> Result<()> {
+        self.delete_conversation_full(id, with_children, false)
+    }
+
+    /// Como `delete_conversation`, eligiendo también qué pasa con sus ramas: se borran o pasan a colgar del
+    /// origen de esta (si no tenía, quedan como conversaciones independientes que recuerdan de dónde salieron).
+    pub fn delete_conversation_full(self: &Arc<Self>, id: &str, with_children: bool, with_branches: bool) -> Result<()> {
+        self.detach_branches(id, with_branches)?;
         for c in self.child_keys(id) {
             if with_children {
                 self.delete_conversation(&c, true)?;

@@ -1,0 +1,17 @@
+{
+  "manifest_version": 2,
+  "name": "Orquesta",
+  "version": "1.2.0",
+  "description": "Conecta Thunderbird con Orquesta (solo en este equipo): leer, buscar y responder correos.",
+  "browser_specific_settings": { "gecko": { "id": "correo@orquesta.local", "strict_min_version": "128.0" } },
+  "background": { "scripts": ["background.js"] },
+  "permissions": [
+    "nativeMessaging",
+    "accountsRead",
+    "messagesRead",
+    "messagesUpdate",
+    "compose",
+    "compose.send",
+    "compose.save"
+  ]
+}

@@ -72,18 +72,31 @@ fn snapshot_tree(repo: &Path) -> Result<(String, String)> {
 
 /// Guarda un punto de restauración antes de un mensaje. Solo en repositorios git.
 pub fn checkpoint(sid: &str, cwd: &str, text: &str) -> Option<Value> {
+    checkpoint_for(sid, cwd, text, None)
+}
+
+/// Como `checkpoint`, anotando el uuid del mensaje que se va a enviar (para encontrarlo al crear una rama).
+pub fn checkpoint_for(sid: &str, cwd: &str, text: &str, uuid: Option<&str>) -> Option<Value> {
     let repo = crate::git::root(&config::expand(cwd))?;
     let (commit, tree) = snapshot_tree(&repo).ok()?;
     let mut map = ckpt_store().lock().unwrap();
     let list = map.entry(sid.to_string()).or_default();
-    // sin cambios desde el anterior: no hace falta otro
+    // sin cambios desde el anterior: no hace falta otro (pero el mensaje queda asociado a él)
     if list.last().map(|l| l["tree"].as_str() == Some(tree.as_str())).unwrap_or(false) {
-        let mut last = list.last().cloned()?;
+        if let (Some(u), Some(last)) = (uuid, list.last_mut()) {
+            match last["uuids"].as_array_mut() {
+                Some(a) => a.push(json!(u)),
+                None => last["uuids"] = json!([u]),
+            }
+            ckpt_save(&map);
+        }
+        let mut last = map.get(sid)?.last().cloned()?;
         last["text"] = json!(text.chars().take(120).collect::<String>());
         return Some(last);
     }
     let _ = git_out(git(&repo).args(["update-ref", &format!("refs/orquesta/ckpt/{}", &commit[..12]), &commit]));
-    let v = json!({"commit": commit, "tree": tree, "t": now(), "text": text.chars().take(120).collect::<String>(), "repo": repo});
+    let v = json!({"commit": commit, "tree": tree, "t": now(), "text": text.chars().take(120).collect::<String>(), "repo": repo,
+        "uuids": uuid.map(|u| vec![u]).unwrap_or_default()});
     list.push(v.clone());
     if list.len() > 200 {
         let gone = list.remove(0);
@@ -93,6 +106,14 @@ pub fn checkpoint(sid: &str, cwd: &str, text: &str) -> Option<Value> {
     }
     ckpt_save(&map);
     Some(v)
+}
+
+/// Foto del estado actual de una carpeta como commit suelto (con referencia, para que git no lo borre).
+pub fn snapshot(cwd: &str) -> Result<String> {
+    let repo = crate::git::root(&config::expand(cwd)).ok_or_else(|| anyhow!("la carpeta no es un repositorio git"))?;
+    let (commit, _) = snapshot_tree(&repo)?;
+    let _ = git_out(git(&repo).args(["update-ref", &format!("refs/orquesta/ckpt/{}", &commit[..12]), &commit]));
+    Ok(commit)
 }
 
 pub fn checkpoints(sid: &str) -> Vec<Value> {
@@ -278,6 +299,14 @@ pub fn run_schedule(app: &Arc<App>, id: &str) -> Result<String> {
         "account": s.account, "cwd": s.cwd, "model": s.model, "effort": s.effort,
         "permission_mode": s.permission_mode, "name": format!("⏰ {}", s.name), "worktree": s.worktree,
     });
+    let mut body = body;
+    if s.inbox {
+        body["inbox"] = json!(true);
+        body["worktree"] = json!(false);
+        if app.account(&s.account)?.is_acp() {
+            body["account"] = json!(crate::inbox::claude_account(app)?);
+        }
+    }
     let opts = app.opts_from(&body);
     let l = app.create_session(opts)?;
     app.spawn(&l)?;
