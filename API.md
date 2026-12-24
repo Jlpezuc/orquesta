@@ -136,6 +136,7 @@ tiempo): vuelve a pedir la instantánea y sigue desde su cursor. Hay un comentar
 | `history` | cambió la lista: vuelve a pedirla |
 | `accounts`, `usage`, `schedules`, `sudo`, `sudo_needed` | vuelve a pedir `/v1/state` |
 | `pr` | `{sid, pr?, news}` novedades del pull request de esa conversación |
+| `voice` | `{progress}` o `{done, error?}` descarga del modelo de voz (ver «Dictado») |
 | `branches` | `{sid}` cambiaron las ramas o los marcadores de esa conversación |
 
 **Receta para abrir una conversación sin perder ni duplicar nada**: 1) `GET /v1/conversations/{id}`; 2) pinta `events` y `partial`;
@@ -179,6 +180,31 @@ Orquesta **no** restringe carpetas: quien la usa a distancia debe aplicar sus pr
 
 Eventos globales: `outbox` (`{pending, added?}`) y `diag` (`{state: start|one|done, …}`). Avisos (`notice`) nuevos: `kind: "outbox"`
 (hay un mensaje por aprobar) y `kind: "diag"` (algo dejó de funcionar; `sid` vacío). `kind: "pr"`: novedad del pull request (`body` lo dice).
+
+## Dictado
+
+Convierte una grabación en texto en el propio computador (whisper.cpp): no gasta uso de ninguna cuenta ni guarda el audio.
+
+`GET /v1/voice` → `{ready, program, model, downloading, size, install, formats, maxSeconds}`. Muestra el botón de grabar solo con
+`ready:true`; un 404 significa que esa versión de Orquesta aún no tiene dictado. Si `program` es true y `model` false, falta
+descargar el modelo (`size` bytes): `POST /v1/voice/download` empieza en segundo plano y avanza por el evento global `voice`
+(`{progress:0..1}` y al final `{done, error?}`); si falla, se puede repetir. Con `program:false`, `install` trae el comando que falta.
+
+`POST /v1/voice/start` → `{ok}`. Opcional: llámalo sin esperar la respuesta al **empezar** a grabar, y el modelo se carga mientras
+el usuario habla. Se descarga solo tras 5 minutos sin uso.
+
+`POST /v1/voice/transcribe?lang=es` → `{text, seconds}`. El cuerpo es **el audio tal cual** (no JSON ni base64), sin importar el
+`content-type`: lo que graba `MediaRecorder` (webm/opus en Chrome y Firefox, mp4/aac en Safari), ogg, wav, mp3, aac o flac; hasta
+`maxSeconds` y 64 MB. `lang` son dos letras; sin él se detecta el idioma. `text` llega vacío si no se oye hablar a nadie: no es un
+error. Repetirlo no tiene efectos, así que se puede reintentar. 400: audio ilegible o demasiado largo · 409: dictado sin preparar ·
+413: demasiado grande. Tarda alrededor de 1 s por minuto de audio, pero si la gráfica está ocupada (p. ej. con un modelo local) se
+usa el procesador: unos 6 s por cada 20 o 30 de audio. Pon un tiempo de espera de 3 minutos, o lo que dure la grabación si es más.
+
+**Receta para una web**: 1) al tocar el botón, `getUserMedia({audio:true})` (exige HTTPS o localhost) y `new MediaRecorder(stream)`,
+y a la vez `start`; 2) al soltar, `recorder.stop()`, espera su evento `stop`, junta los trozos en un `Blob` y apaga las pistas
+(`stream.getTracks().forEach((t) => t.stop())`); 3) mándalo a **tu** servidor, que lo reenvía aquí con el token (el navegador nunca
+lo ve); 4) inserta `text` donde está el cursor, sin enviarlo: el usuario lo revisa. Conserva el `Blob` hasta tener respuesta, para
+poder reintentar si se corta la red.
 
 ## Sudo
 

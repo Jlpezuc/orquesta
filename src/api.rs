@@ -320,6 +320,8 @@ pub fn serve(app: Arc<App>) -> Result<()> {
         .route("/v1/conversations/{id}/marks/{mark}", axum::routing::patch(mark_rename).delete(mark_delete))
         .route("/v1/conversations/{id}/context", get(context))
         .route("/v1/conversations/{id}/{action}", post(action))
+        .route("/v1/voice", get(voice))
+        .route("/v1/voice/{action}", post(voice_action))
         .route("/v1/sudo/{action}", post(sudo))
         .route("/v1/rpc/{method}", post(rpc))
         .fallback(|| async { fail(StatusCode::NOT_FOUND, "ruta desconocida") })
@@ -871,6 +873,45 @@ async fn sudo(State(api): S, Path(what): Path<String>, Body(b): Body) -> R {
     Ok(Json(json!({"unlocked": app.sudo_pw.lock().unwrap().is_some()})))
 }
 
+// ---------------------------------------------------------------- dictado
+
+async fn voice() -> R {
+    run(|| Ok(crate::voice::info())).await
+}
+
+/// `transcribe` recibe el audio tal cual en el cuerpo (no JSON).
+async fn voice_action(State(api): S, Path(what): Path<String>, Query(q): Query<HashMap<String, String>>, req: Request) -> R {
+    let audio = match what.as_str() {
+        "transcribe" => axum::body::Bytes::from_request(req, &()).await.map_err(|e| Fail(e.status(), "la grabación es demasiado grande o llegó cortada".into()))?,
+        "start" | "download" => Default::default(),
+        _ => return Err(Fail(StatusCode::NOT_FOUND, "acción desconocida".into())),
+    };
+    run(move || {
+        let v = crate::voice::info();
+        if v["program"] != true {
+            return Err(Fail(StatusCode::CONFLICT, "el dictado necesita whisper-cpp, que no está instalado en el computador".into()));
+        }
+        if what == "download" {
+            crate::voice::download(&api.app);
+            return Ok(json!({"ok": true}));
+        }
+        if v["ready"] != true {
+            return Err(Fail(StatusCode::CONFLICT, "falta descargar el modelo de voz".into()));
+        }
+        Ok(match what.as_str() {
+            "start" => {
+                crate::voice::start()?;
+                json!({"ok": true})
+            }
+            _ => {
+                let (text, secs) = crate::voice::transcribe(&audio, q.get("lang").map_or("auto", String::as_str))?;
+                json!({"text": text, "seconds": (secs * 10.0).round() / 10.0})
+            }
+        })
+    })
+    .await
+}
+
 /// Resto de funciones de la interfaz que tienen sentido a distancia. Fuera quedan las que abren ventanas en
 /// el PC, gestionan cuentas o permiten definir comandos (servidores MCP).
 const RPC: &[&str] = &[
@@ -929,7 +970,7 @@ fn once(key: Option<&str>, f: impl FnOnce() -> Result<Value>) -> std::result::Re
 
 // ---------------------------------------------------------------- eventos (SSE)
 
-const GLOBAL: &[&str] = &["session", "notice", "closed", "history", "accounts", "usage", "sudo", "sudo_needed", "schedules", "branches", "outbox", "diag", "pr"];
+const GLOBAL: &[&str] = &["session", "notice", "closed", "history", "accounts", "usage", "sudo", "sudo_needed", "schedules", "branches", "outbox", "diag", "pr", "voice"];
 
 async fn events_all(State(api): S, Query(q): Query<HashMap<String, String>>, headers: HeaderMap) -> Response {
     stream(api.app, None, &q, &headers)

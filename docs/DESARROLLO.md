@@ -163,6 +163,9 @@ se gaste cuota, Electron dentro de un Xvfb y las imágenes tomadas por el protoc
   cierra a los 5 min sin uso. Si no puede usar la gráfica, usa el procesador (unos 6 s por pasada en vez de 0,2 s).
 - La ventana captura a 16 kHz con un AudioWorklet y retranscribe el tramo en curso cada segundo; en una pausa, tras 10 s, lo cierra y
   empieza otro. El detector de voz (Silero) es imprescindible: con silencio, Whisper se inventa frases.
+- Otras apps usan el mismo transcriptor por `/v1/voice` (ver API.md). Lo que no sea ya WAV mono de 16 kHz pasa por `ffmpeg`, con una lista
+  cerrada de formatos (una lista de reproducción podría hacerle abrir otros archivos) y un archivo temporal junto al socket (tmpfs).
+- Los audios largos se parten por las pausas en tramos de 12 a 28 s (`pieces`): enteros, el modelo se salta frases o entra en bucle.
 - `HINT` lleva solo vocabulario: con frases completas el modelo omitía o inventaba palabras (comprobado con audio cortado).
 - La ventana concede el micrófono solo a la propia interfaz, nunca a la vista previa. Para probar sin micrófono:
   `--use-fake-device-for-media-stream --use-file-for-fake-audio-capture=<wav> --disable-features=AudioServiceSandbox,AudioServiceOutOfProcess`.

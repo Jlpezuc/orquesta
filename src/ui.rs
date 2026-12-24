@@ -369,7 +369,10 @@ fn call(app: &Arc<App>, method: &str, b: &Value) -> Result<Value> {
             crate::voice::start()?;
             json!(true)
         }
-        "voice" => json!(crate::voice::transcribe(b)?),
+        "voice" => {
+            let audio = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b["wav"].as_str().unwrap_or(""))?;
+            json!(crate::voice::transcribe(&audio, &s(b, "lang"))?.0)
+        }
         "setup_get" => crate::setup::get(app, &s(b, "cwd"))?,
         "setup_save" => {
             crate::setup::save(app, &s(b, "cwd"), b["copy"].as_str().map(String::from), &s(b, "setup"))?;
