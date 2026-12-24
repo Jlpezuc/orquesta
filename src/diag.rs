@@ -311,6 +311,15 @@ fn checks(app: &Arc<App>, deep: bool) -> Vec<Check> {
             Ok(ok("responde"))
         }));
     }
+    for (id, url) in crate::ops::local_providers().into_iter().filter(|(id, _)| id == "llamacpp") {
+        add(&format!("local:{id}"), g, "llama.cpp (modelos locales)", 10, Box::new(move || {
+            let r = ureq::get(&format!("{url}/models")).config().timeout_global(Some(Duration::from_secs(5))).build().call();
+            match r {
+                Ok(mut r) => Ok(ok(count(r.body_mut().read_json::<Value>()?["data"].as_array().map(|a| a.len()).unwrap_or(0), "modelo", "modelos"))),
+                Err(_) => Ok(out("warn", "configurado en opencode, pero no responde").fix("Arranca llama-server (systemctl --user start llama)")),
+            }
+        }));
+    }
     if config::which("ollama").is_some() {
         add("ollama", g, "Ollama (modelos locales)", 10, Box::new(|| {
             let r = ureq::get("http://127.0.0.1:11434/api/tags").config().timeout_global(Some(Duration::from_secs(5))).build().call();
@@ -382,7 +391,7 @@ fn checks(app: &Arc<App>, deep: bool) -> Vec<Check> {
     // ---------------------------------------------------------------- herramientas del sistema
     let g = "Sistema";
     add("git", g, "Git", 10, Box::new(|| Ok(ok(run("git", &["--version"], 8)?.replace("git version ", "")))));
-    add("gh", g, "GitHub (crear PR)", 20, Box::new(|| {
+    add("gh", g, "GitHub (pull requests)", 20, Box::new(|| {
         if config::which("gh").is_none() {
             return Ok(off("gh no está instalado"));
         }
@@ -405,6 +414,17 @@ fn checks(app: &Arc<App>, deep: bool) -> Vec<Check> {
         Ok(match t {
             Some(t) => ok(t),
             None => out("warn", "no hay una herramienta de capturas").fix("Instala spectacle"),
+        })
+    }));
+    add("voz", g, "Dictado por voz", if deep { 60 } else { 5 }, Box::new(move || {
+        Ok(match crate::voice::available() {
+            (false, _) => off("whisper-cpp no está instalado"),
+            (_, false) => off("sin descargar; se ofrece al pulsar el micrófono"),
+            _ if deep => {
+                crate::voice::test()?;
+                ok("transcribe")
+            }
+            _ => ok("instalado"),
         })
     }));
     let dir = app.bin_dir.clone();

@@ -36,6 +36,7 @@ const FILES: &[(&str, &str, &str)] = &[
     ("app.css", "text/css; charset=utf-8", include_str!("../web/app.css")),
     ("app.js", "text/javascript; charset=utf-8", include_str!("../web/app.js")),
     ("md.js", "text/javascript; charset=utf-8", include_str!("../web/md.js")),
+    ("rec.js", "text/javascript; charset=utf-8", include_str!("../web/rec.js")),
     ("vendor/xterm.mjs", "text/javascript; charset=utf-8", include_str!("../web/vendor/xterm.mjs")),
     ("vendor/xterm-fit.mjs", "text/javascript; charset=utf-8", include_str!("../web/vendor/xterm-fit.mjs")),
     ("vendor/xterm.css", "text/css; charset=utf-8", include_str!("../web/vendor/xterm.css")),
@@ -199,6 +200,7 @@ pub async fn dispatch(app: &Arc<App>, method: &str, b: Value) -> Result<Value> {
             let id = s(&b, "id");
             app.verify_account(&id).await.map(|_| json!(true))
         }
+        "review" => crate::review::run(app, &s(&b, "sid"), b["scope"] == "branch").await,
         "diag" => crate::diag::check(app, b["deep"] == true).await,
         "retitle" => retitle(app, &app.own_id(&s(&b, "id"))).await,
         "sudo_unlock" => app.sudo_unlock(&s(&b, "pw")).await.map(|_| json!(true)),
@@ -253,6 +255,7 @@ fn state(app: &App) -> Value {
         "favorites": cfg.favorites,
         "defaultAccount": cfg.default_account,
         "ocModels": *app.oc_models.lock().unwrap(),
+        "ocLocal": ops::local_providers().into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
         "hasCodex": cfg.codex().is_some(),
         "hasAdapter": cfg.codex_acp().is_some(),
         "mcpServers": cfg.mcp_servers,
@@ -343,10 +346,44 @@ fn call(app: &Arc<App>, method: &str, b: &Value) -> Result<Value> {
             v["now"] = json!(now());
             v
         }
-        "git_diff" => json!(git::diff(&s(b, "cwd"), b["path"].as_str())?),
+        "git_diff" => json!(git::diff(&s(b, "cwd"), b["path"].as_str(), b["scope"] == "branch")?),
         "git_commit" => json!(git::commit(&s(b, "cwd"), &s(b, "message"))?),
         "git_push" => json!(git::push(&s(b, "cwd"))?),
-        "git_pr" => json!(git::pr(&s(b, "cwd"), &s(b, "title"), &s(b, "body"))?),
+        "git_pr" => json!(crate::pr::create(app, b["sid"].as_str(), &s(b, "cwd"), &s(b, "title"), &s(b, "body"))?),
+        "pr_status" => crate::pr::status(app, &s(b, "sid"), b["refresh"] == true)?,
+        "pr_set" => crate::pr::set(app, &s(b, "sid"), b)?,
+        "pr_fix" => {
+            crate::pr::fix(app, &s(b, "sid"))?;
+            json!(true)
+        }
+        "pr_merge" => {
+            crate::pr::merge(app, &s(b, "sid"), &s(b, "method"), &s(b, "head"))?;
+            json!(true)
+        }
+        "voice_status" => crate::voice::status(),
+        "voice_download" => {
+            crate::voice::download(app);
+            json!(true)
+        }
+        "voice_start" => {
+            crate::voice::start()?;
+            json!(true)
+        }
+        "voice" => json!(crate::voice::transcribe(b)?),
+        "setup_get" => crate::setup::get(app, &s(b, "cwd"))?,
+        "setup_save" => {
+            crate::setup::save(app, &s(b, "cwd"), b["copy"].as_str().map(String::from), &s(b, "setup"))?;
+            json!(true)
+        }
+        "setup_log" => json!(crate::setup::log(&live()?.st.lock().unwrap().opts.worktree.clone().unwrap_or_default())),
+        "setup_run" => {
+            let l = live()?;
+            let o = l.st.lock().unwrap().opts.clone();
+            let (Some(repo), Some(dir)) = (o.repo, o.worktree) else { bail!("esta sesión no usa un worktree") };
+            crate::setup::again(app, &repo, &dir)?;
+            app.emit_session(&l);
+            json!(true)
+        }
         "worktree_merge" => {
             let o = live()?.st.lock().unwrap().opts.clone();
             let (Some(repo), Some(branch)) = (o.repo, o.branch) else { bail!("esta sesión no usa un worktree") };
@@ -582,7 +619,7 @@ fn call(app: &Arc<App>, method: &str, b: &Value) -> Result<Value> {
             app.sudo_lock();
             json!(true)
         }
-        "ollama" => json!(ops::sync_ollama()?),
+        "ollama" => json!(ops::sync_local()?),
         "terminal" => {
             terminal(app, b)?;
             json!(true)

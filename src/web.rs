@@ -99,7 +99,9 @@ async fn mcp_inner(app: &Arc<App>, tool: &str, b: &Value) -> anyhow::Result<Stri
     match tool {
         "list_accounts" => {
             let mut out = String::new();
-            let models = app.oc_models.lock().unwrap().clone();
+            let on_pc = crate::ops::local_providers();
+            let models: Vec<String> = app.oc_models.lock().unwrap().iter()
+                .map(|m| if crate::ops::is_local(m, &on_pc) { format!("{m} (local)") } else { m.clone() }).collect();
             for acc in app.accounts_json().as_array().unwrap() {
                 if acc["auth"] == "codex" {
                     out.push_str(&format!(

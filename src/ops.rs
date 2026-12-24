@@ -654,40 +654,129 @@ pub async fn git_clone(url: &str, parent: &str) -> Result<PathBuf> {
     Ok(dest)
 }
 
-/// Agrega a ~/.config/opencode/opencode.json todos los modelos instalados en Ollama.
-pub fn sync_ollama() -> Result<usize> {
-    let tags: Value = ureq::get("http://127.0.0.1:11434/api/tags")
-        .call()
-        .map_err(|e| anyhow!("no responde en localhost:11434 ({e})"))?
-        .body_mut()
-        .read_json()?;
-    let path = config::home().join(".config/opencode/opencode.json");
-    let mut cfg: Value = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_else(|| json!({"$schema": "https://opencode.ai/config.json"}));
-    let prov = cfg
-        .as_object_mut()
-        .ok_or_else(|| anyhow!("opencode.json inválido"))?
-        .entry("provider")
-        .or_insert_with(|| json!({}));
-    let ollama = prov.as_object_mut().ok_or_else(|| anyhow!("provider inválido"))?.entry("ollama").or_insert_with(|| {
-        json!({"npm": "@ai-sdk/openai-compatible", "name": "Ollama (local)", "options": {"baseURL": "http://localhost:11434/v1"}, "models": {}})
-    });
-    let models = ollama.as_object_mut().ok_or_else(|| anyhow!("ollama inválido"))?.entry("models").or_insert_with(|| json!({}));
-    let mut n = 0;
-    for m in tags["models"].as_array().into_iter().flatten() {
-        if let Some(name) = m["name"].as_str() {
-            if let Some(obj) = models.as_object_mut() {
-                obj.entry(name.to_string()).or_insert_with(|| json!({"name": format!("{name} (local)")}));
-                n += 1;
+fn opencode_file() -> std::path::PathBuf {
+    config::home().join(".config/opencode/opencode.json")
+}
+
+/// Proveedores de opencode que corren en este equipo: (id, dirección). opencode detecta Ollama, LM Studio y vLLM por su cuenta;
+/// los demás (llama.cpp…) están en su configuración con una dirección local. Se aceptan los dos formatos de opencode.json.
+pub fn local_providers() -> Vec<(String, String)> {
+    let cfg = std::fs::read_to_string(opencode_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    local_in(&cfg)
+}
+
+fn local_in(cfg: &Value) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = [("ollama", 11434), ("lmstudio", 1234), ("vllm", 8000)]
+        .iter()
+        .map(|(id, port)| (id.to_string(), format!("http://127.0.0.1:{port}/v1")))
+        .collect();
+    for (key, opts) in [("provider", "options"), ("providers", "settings")] {
+        for (id, p) in cfg[key].as_object().into_iter().flatten() {
+            let Some(url) = p[opts]["baseURL"].as_str() else { continue };
+            let host = url.split("://").nth(1).unwrap_or(url).split('/').next().unwrap_or("");
+            let host = if host.starts_with('[') { host } else { host.split(':').next().unwrap_or("") };
+            out.retain(|(x, _)| x != id);
+            if matches!(host, "localhost" | "127.0.0.1" | "0.0.0.0") || host.starts_with("[::1]") {
+                out.push((id.clone(), url.trim_end_matches('/').to_string()));
             }
         }
     }
-    if path.exists() {
-        let _ = std::fs::copy(&path, path.with_extension("json.bak"));
+    out
+}
+
+/// ¿El modelo «proveedor/modelo» corre en este equipo?
+pub fn is_local(model: &str, local: &[(String, String)]) -> bool {
+    model.split_once('/').is_some_and(|(p, _)| local.iter().any(|(id, _)| id == p))
+}
+
+fn get_json(url: &str) -> Option<Value> {
+    let c = ureq::get(url).config().timeout_global(Some(std::time::Duration::from_secs(4))).build();
+    c.call().ok()?.body_mut().read_json().ok()
+}
+
+/// Agrega a ~/.config/opencode/opencode.json los modelos de Ollama y los de un servidor de llama.cpp en marcha.
+/// No cambia las entradas que ya existan.
+pub fn sync_local() -> Result<usize> {
+    let path = opencode_file();
+    let mut cfg: Value = match std::fs::read_to_string(&path) {
+        Ok(t) => serde_json::from_str(&t).map_err(|e| anyhow!("no se pudo leer {}: {e}", path.display()))?,
+        Err(_) => json!({"$schema": "https://opencode.ai/config.json"}),
+    };
+    let before = cfg.clone();
+    let (mut n, mut found) = (0, false);
+    if let Some(tags) = get_json("http://127.0.0.1:11434/api/tags") {
+        found = true;
+        for name in tags["models"].as_array().into_iter().flatten().filter_map(|m| m["name"].as_str()) {
+            let p = entry(&mut cfg, "provider", "ollama", || {
+                json!({"npm": "@ai-sdk/openai-compatible", "name": "Ollama (local)", "options": {"baseURL": "http://localhost:11434/v1"}, "models": {}})
+            })?;
+            p.entry(name.to_string()).or_insert_with(|| json!({"name": format!("{name} (local)")}));
+            n += 1;
+        }
     }
-    std::fs::create_dir_all(path.parent().unwrap())?;
-    std::fs::write(&path, serde_json::to_string_pretty(&cfg)?)?;
+    // el puerto ya configurado, el que usa Orquesta en su guía y el de fábrica
+    let mut urls: Vec<String> = local_in(&cfg).into_iter().filter(|(id, _)| id == "llamacpp").map(|(_, u)| u).collect();
+    urls.extend([11435, 8080].map(|p| format!("http://127.0.0.1:{p}/v1")));
+    for url in urls {
+        let Some(list) = get_json(&format!("{url}/models")) else { continue };
+        let models: Vec<&Value> = list["data"].as_array().into_iter().flatten().filter(|m| m["owned_by"] == "llamacpp").collect();
+        if models.is_empty() {
+            continue;
+        }
+        found = true;
+        for m in models {
+            let Some(id) = m["id"].as_str() else { continue };
+            let p = entry(&mut cfg, "providers", "llamacpp", || {
+                // leer un contexto largo puede tardar varios minutos antes de la primera palabra
+                json!({"name": "llama.cpp (local)", "package": "@opencode/ai/providers/openai-compatible",
+                       "settings": {"baseURL": url, "headerTimeout": 1_800_000, "chunkTimeout": 1_800_000}, "models": {}})
+            })?;
+            p.entry(id.to_string()).or_insert_with(|| {
+                let mut v = json!({"name": format!("{id} (local)"), "capabilities": {"tools": true}});
+                if let Some(c) = m["context_length"].as_u64().or(m["meta"]["n_ctx"].as_u64()).filter(|c| *c > 0) {
+                    v["limit"] = json!({"context": c, "output": (c / 4).min(16_384)});
+                }
+                v
+            });
+            n += 1;
+        }
+        break;
+    }
+    if !found {
+        bail!("no hay ningún motor local en marcha (Ollama o llama.cpp)");
+    }
+    if cfg != before {
+        if path.exists() {
+            let _ = std::fs::copy(&path, path.with_extension("json.bak"));
+        }
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(&path, serde_json::to_string_pretty(&cfg)?)?;
+    }
     Ok(n)
+}
+
+/// Los modelos de un proveedor de opencode.json (lo crea con `new` si falta).
+fn entry<'a>(cfg: &'a mut Value, key: &str, id: &str, new: impl FnOnce() -> Value) -> Result<&'a mut serde_json::Map<String, Value>> {
+    cfg.as_object_mut()
+        .and_then(|c| c.entry(key).or_insert_with(|| json!({})).as_object_mut())
+        .and_then(|p| p.entry(id).or_insert_with(new).as_object_mut())
+        .and_then(|p| p.entry("models").or_insert_with(|| json!({})).as_object_mut())
+        .ok_or_else(|| anyhow!("opencode.json tiene un formato inesperado en «{key}.{id}»"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconoce_los_motores_locales() {
+        let l = local_in(&json!({
+            "provider": {"ollama": {"options": {"baseURL": "http://192.168.1.5:11434/v1"}}, "otro": {"options": {"baseURL": "https://localhost.ejemplo.com/v1"}}},
+            "providers": {"llamacpp": {"settings": {"baseURL": "http://127.0.0.1:11435/v1/"}}, "deepseek": {}},
+        }));
+        assert!(is_local("llamacpp/qwen4", &l) && is_local("lmstudio/x", &l));
+        // un Ollama en otro equipo no gasta la gráfica de este
+        assert!(!is_local("ollama/qwen3", &l) && !is_local("otro/x", &l) && !is_local("deepseek/x", &l) && !is_local("llamacpp", &l));
+        assert!(l.contains(&("llamacpp".into(), "http://127.0.0.1:11435/v1".into())));
+    }
 }

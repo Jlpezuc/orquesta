@@ -57,6 +57,8 @@ pub struct SessionOpts {
     pub repo: Option<String>,
     /// Servidores MCP elegidos para esta sesión (None = los activados por defecto).
     pub mcp: Option<Vec<String>>,
+    /// Pull request de esta sesión y qué hacer con él (ver `pr.rs`).
+    pub pr: Option<crate::pr::Watch>,
     /// Rama de otra conversación: de dónde salió y desde qué punto (ver `branch.rs`).
     pub fork: Option<crate::branch::Fork>,
     /// Solo al crear: pedir un worktree aislado.
@@ -402,6 +404,7 @@ impl App {
             "lastError": st.last_error,
             "turns": st.turns,
             "sudoWaiting": st.sudo_waiting,
+            "setup": st.opts.worktree.as_deref().and_then(crate::setup::status),
             "autoTitle": crate::extra::auto_title(&format!("user:{}", l.id)).or_else(|| crate::extra::auto_title(&l.id)),
         })
     }
@@ -518,7 +521,7 @@ impl App {
         self.save_meta();
     }
 
-    pub fn create_session(&self, mut opts: SessionOpts) -> Result<Arc<Live>> {
+    pub fn create_session(self: &Arc<Self>, mut opts: SessionOpts) -> Result<Arc<Live>> {
         let cwd = config::expand(&opts.cwd);
         if !cwd.is_dir() {
             bail!("la carpeta no existe: {}", cwd.display());
@@ -531,6 +534,7 @@ impl App {
             opts.worktree = Some(opts.cwd.clone());
             opts.branch = Some(branch);
             opts.repo = Some(repo.to_string_lossy().to_string());
+            crate::setup::prepare(self, &repo, &opts.cwd);
         }
         let acc = self.account(&opts.account)?;
         let claude_alias = ["fable", "opus", "sonnet", "haiku"].iter().any(|m| opts.model.starts_with(m));
@@ -561,6 +565,7 @@ impl App {
                  otras sesiones pueden estar editando el repositorio original en paralelo. Haz tus commits en esta rama; \
                  el usuario la fusionará desde Orquesta."
             ));
+            s.push_str(&crate::setup::note(self, r, opts.worktree.as_deref().unwrap_or(&opts.cwd)));
         }
         // Rama en otra carpeta: los mensajes heredados nombran rutas de la original (el historial no se toca).
         if let Some(f) = opts.fork.as_ref().filter(|f| !f.cwd.is_empty() && f.cwd != opts.cwd) {
@@ -620,12 +625,13 @@ impl App {
         for a in &cfg.accounts {
             let line = if a.is_opencode() {
                 let free: Vec<&str> = models.iter().filter(|m| m.ends_with("-free")).map(|m| m.as_str()).collect();
-                let local: Vec<&str> = models.iter().filter(|m| m.starts_with("ollama/")).map(|m| m.as_str()).collect();
+                let on_pc = crate::ops::local_providers();
+                let local: Vec<&str> = models.iter().filter(|m| crate::ops::is_local(m, &on_pc)).map(|m| m.as_str()).collect();
                 let others = models.len() - free.len() - local.len();
                 format!(
                     "OpenCode (otros proveedores; el modelo va como proveedor/modelo). Gratis: {}. Locales: {}. Otros conectados: {others}.",
                     if free.is_empty() { "ninguno".into() } else { free.join(", ") },
-                    if local.is_empty() { "ninguno".into() } else { local.join(", ") },
+                    if local.is_empty() { "ninguno".into() } else { format!("{} (corren en este equipo: encárgales de a una tarea a la vez)", local.join(", ")) },
                 )
             } else if a.is_codex() {
                 format!("Codex de OpenAI con la cuenta ChatGPT {} (usa su modelo por defecto).", a.email.clone().unwrap_or_default())
@@ -1344,6 +1350,12 @@ pub async fn notify_when_windowless(app: Arc<App>) {
             Some("diag") if windowless && v["broken"].as_array().is_some_and(|b| !b.is_empty()) => {
                 let b: Vec<&str> = v["broken"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
                 desktop_notify(&app, "Orquesta: algo dejó de funcionar", &b.join("\n"))
+            }
+            Some("pr") if windowless => {
+                let title = v["sid"].as_str().map(|id| crate::api::title_of(&app, id)).unwrap_or_default();
+                for n in v["news"].as_array().into_iter().flatten().filter_map(|x| x.as_str()) {
+                    desktop_notify(&app, "Orquesta", &format!("{n} («{title}»)"));
+                }
             }
             Some("sudo_needed") if windowless => desktop_notify(&app, "Orquesta: sudo", "Una sesión necesita la contraseña de sudo"),
             _ => {}

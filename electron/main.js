@@ -66,6 +66,14 @@ function create() {
     }
   });
 
+  // Micrófono (dictado): solo la propia interfaz, nunca lo que se muestre en la vista previa, y sin cámara.
+  win.webContents.session.setPermissionRequestHandler((_wc, permission, cb, d) => {
+    if (permission !== 'media') return cb(true);
+    let origin = '';
+    try { origin = new URL(d.securityOrigin || d.requestingUrl).origin; } catch (_) {}
+    cb(origin === ORIGIN && (d.mediaTypes || []).every((t) => t === 'audio'));
+  });
+
   // Atajos de zoom y recarga (sin menú).
   win.webContents.on('before-input-event', (e, input) => {
     if (input.type !== 'keyDown' || !input.control) return;

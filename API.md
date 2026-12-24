@@ -135,6 +135,7 @@ tiempo): vuelve a pedir la instantánea y sigue desde su cursor. Hay un comentar
 | `closed` | `{sid}` |
 | `history` | cambió la lista: vuelve a pedirla |
 | `accounts`, `usage`, `schedules`, `sudo`, `sudo_needed` | vuelve a pedir `/v1/state` |
+| `pr` | `{sid, pr?, news}` novedades del pull request de esa conversación |
 | `branches` | `{sid}` cambiaron las ramas o los marcadores de esa conversación |
 
 **Receta para abrir una conversación sin perder ni duplicar nada**: 1) `GET /v1/conversations/{id}`; 2) pinta `events` y `partial`;
@@ -150,7 +151,10 @@ deltas que se sustituyen al llegar el `assistant` completo.
 | `search` | `{q}` busca dentro de todas las conversaciones |
 | `files` | `{cwd}` · `read_file` `{cwd,path}` |
 | `ls` | `{path,hidden}` · `mkdir` `{parent,name}` · `favorite` `{path}` (alterna) |
-| `git_status` | `{cwd}` · `git_diff` `{cwd,path?}` · `git_commit` `{cwd,message}` · `git_push` `{cwd}` · `git_pr` `{cwd,title,body}` |
+| `git_status` | `{cwd}` · `git_diff` `{cwd,path?,scope?}` (`scope:"branch"`: todo lo de la rama) · `git_commit` `{cwd,message}` · `git_push` `{cwd}` · `git_pr` `{cwd,title,body,sid?}` (con `sid` la conversación sigue el PR) |
+| `pr_status` | `{sid,refresh?}` → `{pr}` (`null` si no hay) · `pr_set` `{sid,auto_fix?,auto_merge?}` · `pr_fix` `{sid}` manda al agente fallos y comentarios · `pr_merge` `{sid,method:"merge\|squash\|rebase",head}` (`head`: el commit visto en `pr_status`) |
+| `review` | `{sid,scope?}` revisa los cambios: `{comments:[{path,line,severity,text}],cost}`. Tarda minutos y gasta uso |
+| `setup_log` | `{sid}` registro de la preparación del worktree |
 | `worktree_merge`, `worktree_remove` | `{sid}` (abierta) |
 | `ckpt_list` | `{sid}` puntos de restauración · `ckpt_restore` `{sid,commit}` (abierta y sin trabajar) |
 | `branch_preview` | `{id,uuid,mode}` (ver «Ramas y marcadores») |
@@ -158,7 +162,7 @@ deltas que se sustituyen al llegar el `assistant` completo.
 | `schedule_save` | `{schedule:{id?,name,enabled,account,cwd,prompt,model,effort,permission_mode,worktree,when:"daily\|weekdays\|hourly\|interval",time:"HH:MM",every:<min>}}` |
 | `schedule_delete`, `schedule_run` | `{id}` |
 
-No se exponen a propósito: cuentas y tokens, servidores MCP (definen comandos), terminales, abrir ventanas en el PC ni apagar Orquesta.
+No se exponen a propósito: cuentas y tokens, servidores MCP y la preparación de worktrees (definen comandos), terminales, abrir ventanas en el PC ni apagar Orquesta.
 
 Orquesta **no** restringe carpetas: quien la usa a distancia debe aplicar sus propias reglas a `cwd`, `path`, `add_dirs` y `parent`.
 
@@ -174,7 +178,7 @@ Orquesta **no** restringe carpetas: quien la usa a distancia debe aplicar sus pr
 | `diag_last` | `{}` | Último resultado, sin revisar |
 
 Eventos globales: `outbox` (`{pending, added?}`) y `diag` (`{state: start|one|done, …}`). Avisos (`notice`) nuevos: `kind: "outbox"`
-(hay un mensaje por aprobar) y `kind: "diag"` (algo dejó de funcionar; `sid` vacío).
+(hay un mensaje por aprobar) y `kind: "diag"` (algo dejó de funcionar; `sid` vacío). `kind: "pr"`: novedad del pull request (`body` lo dice).
 
 ## Sudo
 
