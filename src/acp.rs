@@ -132,8 +132,7 @@ impl App {
                 "args": ["mcp"],
                 "env": [
                     {"name": "ORQUESTA_URL", "value": format!("http://127.0.0.1:{port}")},
-                    {"name": "ORQUESTA_SECRET", "value": self.secret},
-                    {"name": "ORQUESTA_SESSION", "value": l.id},
+                    {"name": "ORQUESTA_SECRET", "value": l.mcp_token},
                 ]
             }));
         }

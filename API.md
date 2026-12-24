@@ -70,6 +70,9 @@ después. Con el mismo `client_id` (hasta 100 caracteres) una repetición no ree
 
 `POST /v1/conversations/{id}/permissions/{requestId}` `{allow, always?, message?, answers?}`. `always` acepta las `suggestions`.
 Para `tool:"AskUserQuestion"`, manda `allow:true` y `answers:{"<texto de la pregunta>":"<opción o texto libre>"}`.
+Las solicitudes con `own:true` las hace Orquesta, no el agente: ahora, crear un subagente en otro modelo o cuenta. `title` dice qué quiere
+(«crear un subagente en …», va tras «Quiere») e `input` trae `{account,model,local,cwd,worktree,name,prompt}`. Se responden igual;
+`always` convierte la conversación en jefe (podrá crear más sin preguntar).
 Para `ExitPlanMode`, `allow:true` aprueba el plan; `allow:false` + `message` pide cambios.
 
 `POST /v1/conversations/{id}/open | interrupt | stop | close | rename {name} | retitle`. `interrupt` corta el turno; `stop` mata el

@@ -101,11 +101,23 @@ pub struct Live {
     pub interrupted: std::sync::atomic::AtomicBool,
     /// Peticiones de control al CLI que esperan respuesta (por request_id).
     pub ctl: Mutex<HashMap<String, tokio::sync::oneshot::Sender<Value>>>,
+    /// Identifica a esta sesión ante el servidor MCP de Orquesta (una no puede hacerse pasar por otra).
+    pub mcp_token: String,
+    /// Preguntas de la propia Orquesta que esperan al usuario: (permitido, motivo). Ver `ask_user`.
+    pub asks: Mutex<HashMap<String, oneshot::Sender<(bool, String)>>>,
 }
 
 impl Live {
     fn bump(&self) {
         self.changed.send_modify(|x| *x += 1);
+    }
+}
+
+/// Lo que pide una solicitud pendiente, para los avisos: «usar Bash», «crear un subagente en …».
+pub fn wants(p: &Value) -> String {
+    match p["title"].as_str() {
+        Some(t) => t.to_string(),
+        None => format!("usar {}", p["tool"].as_str().unwrap_or("una herramienta")),
     }
 }
 
@@ -473,6 +485,8 @@ impl App {
             changed: watch::channel(0).0,
             interrupted: Default::default(),
             ctl: Default::default(),
+            mcp_token: uuid::Uuid::new_v4().simple().to_string(),
+            asks: Default::default(),
         });
         self.sessions.lock().unwrap().insert(id.to_string(), l.clone());
         Ok(l)
@@ -591,6 +605,16 @@ impl App {
                 self.accounts_brief()
             ));
         }
+        if self.may_delegate(opts) {
+            s.push_str(
+                " Si el usuario pide un subagente o una tarea en otro modelo, motor o cuenta (Qwen u otro modelo local, DeepSeek, GPT, \
+                 otra cuenta de Claude…), créalo con mcp__orquesta__start_session (los ids de cuenta y modelo salen de \
+                 mcp__orquesta__list_accounts): Orquesta le pide permiso y la tarea queda como subconversación, donde el usuario la \
+                 ve trabajar. Luego espérala con mcp__orquesta__wait_session. No lances otros agentes por la terminal (opencode, \
+                 codex, claude -p) ni llames directamente al servidor del modelo: el usuario no podría seguirlos. Para tus propios \
+                 subagentes de Claude sigue usando tu herramienta habitual, y no propongas otros modelos si no te lo piden.",
+            );
+        }
         if opts.inbox {
             s.push_str(&crate::inbox::prompt(self));
         }
@@ -601,6 +625,12 @@ impl App {
             ));
         }
         s
+    }
+
+    /// Sesión de Claude que, sin ser jefe, puede crear subagentes en otros modelos si el usuario acepta cada uno.
+    /// Las tareas no: no crean otras tareas.
+    fn may_delegate(&self, opts: &SessionOpts) -> bool {
+        !opts.boss && !opts.inbox && opts.parent.is_none() && self.account(&opts.account).is_ok_and(|a| !a.is_acp())
     }
 
     /// Servidores MCP del usuario que van en esta sesión.
@@ -717,15 +747,15 @@ impl App {
             };
             servers.insert(m.name.clone(), v);
         }
-        if opts.boss {
+        let tools = opts.boss || self.may_delegate(&opts);
+        if tools {
             let port = self.cfg.read().unwrap().port;
             servers.insert("orquesta".into(), json!({
                 "command": self.exe,
                 "args": ["mcp"],
                 "env": {
                     "ORQUESTA_URL": format!("http://127.0.0.1:{port}"),
-                    "ORQUESTA_SECRET": self.secret,
-                    "ORQUESTA_SESSION": l.id,
+                    "ORQUESTA_SECRET": l.mcp_token,
                 }
             }));
         }
@@ -736,8 +766,7 @@ impl App {
                 "args": ["mcp", "mensajes"],
                 "env": {
                     "ORQUESTA_URL": format!("http://127.0.0.1:{port}"),
-                    "ORQUESTA_SECRET": self.secret,
-                    "ORQUESTA_SESSION": l.id,
+                    "ORQUESTA_SECRET": l.mcp_token,
                 }
             }));
             cmd.args(crate::inbox::cli_args());
@@ -748,7 +777,8 @@ impl App {
             config::write_private(&path, &json!({"mcpServers": servers}).to_string())?;
             cmd.args(["--mcp-config", &path.to_string_lossy()]);
         }
-        if opts.boss {
+        if tools {
+            // sin ser jefe, el permiso para crear un subagente lo pide Orquesta (en cualquier modo de permisos)
             cmd.args(["--allowedTools", "mcp__orquesta"]);
         }
         cmd.args(["--append-system-prompt", &self.system_prompt(l, &opts)]);
@@ -778,6 +808,7 @@ impl App {
             st.last_error = None;
             st.stderr.clear();
             st.pending.clear();
+            l.asks.lock().unwrap().clear();
         }
         tokio::spawn(async move {
             while let Some(line) = rx.recv().await {
@@ -848,6 +879,7 @@ impl App {
                 st.stdin = None;
                 st.kill = None;
                 st.pending.clear();
+                lc.asks.lock().unwrap().clear();
                 lc.ctl.lock().unwrap().clear(); // quien esperaba una respuesta recibe un error
                 if code.unwrap_or(0) != 0 && st.status != "stopping" {
                     let tail = st.stderr.iter().rev().take(6).rev().cloned().collect::<Vec<_>>().join("\n");
@@ -949,6 +981,7 @@ impl App {
             }
             "rate_limit_event" => self.record_rate(&account, &v["rate_limit_info"]),
             "result" => {
+                self.drop_asks(l);
                 {
                     let mut st = l.st.lock().unwrap();
                     st.status = "idle".into();
@@ -1093,6 +1126,9 @@ impl App {
 
     pub fn interrupt(&self, l: &Live) -> bool {
         l.interrupted.store(true, std::sync::atomic::Ordering::Relaxed);
+        if self.drop_asks(l) {
+            self.emit_session(l);
+        }
         if self.is_acp(l) {
             return self.acp_cancel(l);
         }
@@ -1105,6 +1141,36 @@ impl App {
             st.status = "stopping".into();
             let _ = k.send(());
         }
+    }
+
+    /// Pregunta algo al usuario en nombre de la sesión, con la misma tarjeta (y la misma API) que los permisos.
+    /// `title`: qué quiere hacer («crear un subagente en …»). «Permitir siempre» la convierte en jefe.
+    /// None: se interrumpió o terminó antes de responder.
+    pub async fn ask_user(&self, l: &Arc<Live>, tool: &str, title: &str, input: Value) -> Option<(bool, String)> {
+        let id = format!("orq-{}", uuid::Uuid::new_v4().simple());
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut st = l.st.lock().unwrap();
+            st.stdin.as_ref()?; // el proceso ya terminó
+            l.asks.lock().unwrap().insert(id.clone(), tx);
+            st.pending.push(json!({"requestId": id, "own": true, "tool": tool, "title": title, "input": input, "suggestions": [{"type": "boss"}]}));
+            st.status = "permission".into();
+        }
+        self.emit_session(l);
+        rx.await.ok()
+    }
+
+    /// Retira las preguntas de Orquesta sin responder. Devuelve si había alguna.
+    fn drop_asks(&self, l: &Live) -> bool {
+        let mut st = l.st.lock().unwrap();
+        let n = st.pending.len();
+        st.pending.retain(|p| p["own"] != true);
+        l.asks.lock().unwrap().clear();
+        let had = st.pending.len() < n;
+        if had && st.pending.is_empty() && st.status == "permission" {
+            st.status = "working".into();
+        }
+        had
     }
 
     pub fn answer_permission(&self, l: &Arc<Live>, request_id: &str, allow: bool, always: bool, message: Option<String>) -> Result<()> {
@@ -1128,6 +1194,17 @@ impl App {
             }
             p
         };
+        if p["own"] == true {
+            if allow && always {
+                l.st.lock().unwrap().opts.boss = true;
+                self.persist_opts(l);
+            }
+            if let Some(tx) = l.asks.lock().unwrap().remove(request_id) {
+                let _ = tx.send((allow, message.unwrap_or_default()));
+            }
+            self.emit_session(l);
+            return Ok(());
+        }
         if self.is_acp(l) {
             self.acp_answer(l, &p, allow, always);
             self.emit_session(l);
@@ -1336,8 +1413,7 @@ pub async fn notify_when_windowless(app: Arc<App>) {
                     continue;
                 }
                 if st == "permission" {
-                    let tool = s["pending"][0]["tool"].as_str().unwrap_or("una herramienta");
-                    desktop_notify(&app, "Orquesta: pide permiso", &format!("«{}» quiere usar {tool}", title_of(s)));
+                    desktop_notify(&app, "Orquesta: pide permiso", &format!("«{}» quiere {}", title_of(s), wants(&s["pending"][0])));
                 } else if prev == "working" && st == "idle" && s["opts"]["parent"].is_null() {
                     desktop_notify(&app, "Orquesta", &format!("«{}» terminó", title_of(s)));
                 } else if st == "error" {

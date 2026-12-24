@@ -571,7 +571,7 @@ function onEvent(m) {
         if (st === 'permission') {
           const t = sessTitle(s);
           if (s.id !== S.current) toast(`«${t}» pide permiso`, 'warn');
-          notify('Orquesta: pide permiso', `«${t}» quiere usar ${s.pending?.[0]?.tool || 'una herramienta'}`, s.id);
+          notify('Orquesta: pide permiso', `«${t}» quiere ${s.pending?.[0]?.title || `usar ${s.pending?.[0]?.tool || 'una herramienta'}`}`, s.id);
         }
         if (was === 'working' && st === 'idle') {
           loadHistory(isAcpAcc(acc(s.opts.account)));
@@ -905,7 +905,7 @@ function attentionList() {
   const out = [];
   for (const s of S.sessions) {
     let why = null, kind = null;
-    if (s.status === 'permission') { why = `pide permiso: ${s.pending?.[0]?.tool || 'herramienta'}`; kind = 'permission'; }
+    if (s.status === 'permission') { why = `pide permiso: ${s.pending?.[0]?.title || s.pending?.[0]?.tool || 'herramienta'}`; kind = 'permission'; }
     else if (s.sudoWaiting) { why = 'espera la contraseña de sudo'; kind = 'permission'; }
     else if (s.status === 'error') { why = 'se detuvo con un error'; kind = 'error'; }
     else if (S.unread.has(s.id) && !shown(s.id)) { why = 'terminó'; kind = 'idle'; }
@@ -3060,7 +3060,7 @@ function renderToolbar() {
     onClick: () => { if (!o.sudo && !S.sudo) sudoModal(); setting({ sudo: !o.sudo }); },
   }));
   if (!o.inbox) items.push(tchip({
-    icon: 'crown', label: 'Jefe', on: o.boss, tip: 'Jefe: puede crear y dirigir sesiones en tus otras cuentas y modelos',
+    icon: 'crown', label: 'Jefe', on: o.boss, tip: 'Jefe: crea y dirige sesiones en tus otras cuentas y modelos sin preguntarte. Sin esto, te pide permiso para cada una',
     onClick: () => setting({ boss: !o.boss }),
   }));
   const used = s.ctxTokens || 0, win = Math.max(1, s.ctxWindow || 1000000);
@@ -3176,6 +3176,13 @@ function paintTasks(id, entry) {
   fill(slot, box);
 }
 
+/** Encargo que una conversación quiere dar a un subagente (ver approve_task en web.rs). */
+function taskDetail(i) {
+  return h('div', { class: 'vstack tight' },
+    h('div', { class: 'help' }, `Carpeta: ${i.cwd}${i.worktree ? ', en un worktree aparte' : ''}. ${i.local ? 'No gasta uso de ninguna cuenta.' : `Usa la cuenta «${i.account}».`}`),
+    h('pre', { class: 'block' }, i.prompt));
+}
+
 function renderPerms() {
   const s = session(S.current);
   if (!s || !S.view) return;
@@ -3185,11 +3192,11 @@ function renderPerms() {
     const answer = (allow, always) => act('permission', { sid: s.id, req: p.requestId, allow, always });
     const reason = typeof p.reason === 'string' ? p.reason : p.reason?.reason || p.reason?.type || '';
     return h('div', { class: 'perm' },
-      h('div', { class: 'perm-title' }, ic('shield'), `${who} quiere usar ${p.tool}`, reason ? h('span', { class: 'reason' }, '· ' + reason) : null),
-      toolDetail(p.tool, p.input),
+      h('div', { class: 'perm-title' }, ic(p.own ? 'users' : 'shield'), `${who} quiere ${p.title || `usar ${p.tool}`}`, reason ? h('span', { class: 'reason' }, '· ' + reason) : null),
+      p.own ? taskDetail(p.input) : toolDetail(p.tool, p.input),
       h('div', { class: 'perm-actions' },
         h('button', { class: 'btn primary', type: 'button', onclick: () => answer(true, false) }, ic('check'), 'Permitir'),
-        (p.suggestions || []).length ? h('button', { class: 'btn', type: 'button', tip: 'No volver a preguntar por esto', onclick: () => answer(true, true) }, 'Permitir siempre') : null,
+        (p.suggestions || []).length ? h('button', { class: 'btn', type: 'button', tip: p.own ? 'Convierte esta conversación en Jefe: podrá crear más subagentes, en cualquier cuenta, sin preguntarte' : 'No volver a preguntar por esto', onclick: () => answer(true, true) }, 'Permitir siempre') : null,
         h('button', { class: 'btn danger', type: 'button', onclick: () => denyModal(s.id, p.requestId) }, 'Rechazar'),
         (s.pending || []).length > 1 ? h('span', { class: 'hint' }, `${s.pending.length} pendientes`) : null));
   });

@@ -1,4 +1,4 @@
-//! Servidor MCP (stdio) que se le da a la sesión jefe, y el helper SUDO_ASKPASS.
+//! Servidor MCP (stdio) con el que las sesiones crean y dirigen otras, y el helper SUDO_ASKPASS.
 //! Ambos reenvían al servidor HTTP local de Orquesta.
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
@@ -87,7 +87,6 @@ fn tools() -> Value {
 pub fn run_mcp() -> anyhow::Result<()> {
     let url = std::env::var("ORQUESTA_URL")?;
     let secret = std::env::var("ORQUESTA_SECRET")?;
-    let session = std::env::var("ORQUESTA_SESSION")?;
     let inbox = std::env::args().nth(2).as_deref() == Some("mensajes");
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -109,7 +108,7 @@ pub fn run_mcp() -> anyhow::Result<()> {
                 let args = msg["params"]["arguments"].clone();
                 let r = ureq::post(&format!("{url}/api/mcp/{name}"))
                     .header("x-orquesta", &secret)
-                    .send_json(json!({"caller": session, "args": args}));
+                    .send_json(json!({"args": args}));
                 let (text, is_error) = match r {
                     Ok(mut resp) => match resp.body_mut().read_json::<Value>() {
                         Ok(v) => (

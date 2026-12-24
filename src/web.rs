@@ -48,7 +48,7 @@ async fn guard(State(app): S, req: Request, next: Next) -> Response {
             return (StatusCode::UNAUTHORIZED, "sin token").into_response();
         }
     } else if path.starts_with("/api/mcp/") {
-        let ok = req.headers().get("x-orquesta").and_then(|h| h.to_str().ok()) == Some(app.secret.as_str());
+        let ok = key(req.headers()) == app.secret || by_token(&app, key(req.headers())).is_some();
         if !ok {
             return (StatusCode::UNAUTHORIZED, "falta el secreto").into_response();
         }
@@ -57,6 +57,15 @@ async fn guard(State(app): S, req: Request, next: Next) -> Response {
         return (StatusCode::FORBIDDEN, "sin autorización").into_response();
     }
     next.run(req).await
+}
+
+fn key(h: &HeaderMap) -> &str {
+    h.get("x-orquesta").and_then(|h| h.to_str().ok()).unwrap_or("")
+}
+
+/// La sesión a la que se entregó ese secreto.
+fn by_token(app: &App, token: &str) -> Option<Arc<crate::app::Live>> {
+    app.sessions.lock().unwrap().values().find(|l| l.mcp_token == token).cloned()
 }
 
 async fn askpass(State(app): S, headers: HeaderMap) -> Response {
@@ -76,24 +85,67 @@ fn pct(v: &Value) -> String {
     }
 }
 
-async fn mcp_tool(State(app): S, Path(tool): Path<String>, Json(b): Json<Value>) -> Json<Value> {
-    match mcp_inner(&app, &tool, &b).await {
+/// Una sesión que no es jefe quiere crear un subagente: se comprueba el encargo y se le pregunta al usuario.
+async fn approve_task(app: &Arc<App>, caller: &Arc<crate::app::Live>, a: &mut Value) -> anyhow::Result<()> {
+    let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
+    let (model, cwd, prompt) = (s("model"), s("cwd"), s("prompt"));
+    let acc = app.account(&s("account"))?;
+    if !crate::config::expand(&cwd).is_dir() || cwd.is_empty() {
+        anyhow::bail!("la carpeta no existe: {cwd}");
+    }
+    if prompt.trim().is_empty() {
+        anyhow::bail!("falta la instrucción (prompt)");
+    }
+    let known = app.oc_models.lock().unwrap().clone();
+    if acc.is_opencode() && !model.is_empty() && !known.is_empty() && !known.contains(&model) {
+        anyhow::bail!("no existe el modelo {model}. Disponibles: {}", known.join(", "));
+    }
+    // ni más permisos que quien lo pide ni sudo: eso solo lo decide un jefe
+    a["permission_mode"] = Value::Null;
+    a["sudo"] = Value::Null;
+    let local = crate::ops::is_local(&model, &crate::ops::local_providers());
+    let what = match model.rsplit('/').next().filter(|m| !m.is_empty()) {
+        Some(m) if local => format!("{m}, en este equipo"),
+        Some(m) => format!("{m}, con la cuenta «{}»", acc.label),
+        None => format!("la cuenta «{}»", acc.label),
+    };
+    let input = crate::history::slim(json!({"account": acc.label, "model": model, "local": local, "cwd": cwd, "worktree": a["worktree"] == true, "name": a["name"], "prompt": prompt}));
+    match app.ask_user(caller, "mcp__orquesta__start_session", &format!("crear un subagente en {what}"), input).await {
+        Some((true, _)) => Ok(()),
+        Some((false, why)) => anyhow::bail!(
+            "El usuario no permitió crear este subagente. {}No lo lances por otra vía: pregúntale cómo seguir.",
+            if why.trim().is_empty() { String::new() } else { format!("Motivo: {}. ", why.trim().trim_end_matches('.')) }
+        ),
+        None => anyhow::bail!("se interrumpió antes de que el usuario respondiera"),
+    }
+}
+
+async fn mcp_tool(State(app): S, Path(tool): Path<String>, headers: HeaderMap, Json(b): Json<Value>) -> Json<Value> {
+    match mcp_inner(&app, by_token(&app, key(&headers)), &tool, &b["args"]).await {
         Ok(text) => Json(json!({"text": text})),
         Err(e) => Json(json!({"text": e.to_string(), "error": true})),
     }
 }
 
-async fn mcp_inner(app: &Arc<App>, tool: &str, b: &Value) -> anyhow::Result<String> {
-    let caller_id = b["caller"].as_str().unwrap_or("");
-    let a = &b["args"];
-    let caller = app.live(caller_id);
+/// `caller` es None solo en el diagnóstico.
+async fn mcp_inner(app: &Arc<App>, caller: Option<Arc<crate::app::Live>>, tool: &str, a: &Value) -> anyhow::Result<String> {
+    let caller_id = caller.as_ref().map(|l| l.id.as_str()).unwrap_or("");
     // las de Mensajes solo tienen sus herramientas (y nadie más las tiene)
     if caller.as_ref().is_some_and(|l| l.st.lock().unwrap().opts.inbox) {
         let (app, sid, tool, a) = (app.clone(), caller_id.to_string(), tool.to_string(), a.clone());
         return tokio::task::spawn_blocking(move || crate::inbox::tool(&app, &sid, &tool, &a)).await?;
     }
+    // quien no es jefe solo maneja las sesiones que creó, y crea cada una con el permiso del usuario
+    let guest = caller.as_ref().is_none_or(|l| !l.st.lock().unwrap().opts.boss);
+    let mine = |id: &str| -> anyhow::Result<()> {
+        if guest && !app.descends_from(&app.own_id(id), caller_id) {
+            anyhow::bail!("solo puedes usar las sesiones que creaste tú (ver list_sessions)");
+        }
+        Ok(())
+    };
     let sid = || -> anyhow::Result<Arc<crate::app::Live>> {
         let id = a["session_id"].as_str().unwrap_or("");
+        mine(id)?;
         app.live(id).ok_or_else(|| anyhow::anyhow!("no hay una sesión abierta con id {id}"))
     };
     match tool {
@@ -132,7 +184,11 @@ async fn mcp_inner(app: &Arc<App>, tool: &str, b: &Value) -> anyhow::Result<Stri
             Ok(out)
         }
         "start_session" => {
-            let caller = caller.ok_or_else(|| anyhow::anyhow!("sesión jefe desconocida"))?;
+            let caller = caller.as_ref().ok_or_else(|| anyhow::anyhow!("sesión desconocida"))?;
+            let mut a = a.clone();
+            if guest {
+                approve_task(app, caller, &mut a).await?;
+            }
             let copts = caller.st.lock().unwrap().opts.clone();
             let mut body = a.clone();
             if body["model"].is_null() {
@@ -182,6 +238,7 @@ async fn mcp_inner(app: &Arc<App>, tool: &str, b: &Value) -> anyhow::Result<Stri
         }
         "read_session" => {
             let id = a["session_id"].as_str().unwrap_or("").to_string();
+            mine(&id)?;
             let n = a["last_n"].as_u64().unwrap_or(6) as usize;
             let msgs = match history::find(&app.roots(), &id) {
                 Some(path) => tokio::task::spawn_blocking(move || history::last_texts(&path, n)).await?,
@@ -202,7 +259,7 @@ async fn mcp_inner(app: &Arc<App>, tool: &str, b: &Value) -> anyhow::Result<Stri
             for s in sessions.as_array().unwrap() {
                 let o = &s["opts"];
                 let mine = o["parent"].as_str() == Some(caller_id);
-                if s["id"].as_str() == Some(caller_id) {
+                if s["id"].as_str() == Some(caller_id) || (guest && !mine) {
                     continue;
                 }
                 lines.push((
